@@ -122,6 +122,9 @@ pub struct Pano {
     pub horizon_mm: f32,
     /// desk bounds of all outputs (mm): min x, min y, max x, max y
     pub bounds: [f32; 4],
+    /// each output's desk rect (mm, x0 y0 x1 y1), left to right; `n_outs` used
+    pub outs: [[f32; 4]; 4],
+    pub n_outs: u32,
 }
 
 /// Where one output sits on the desk.
@@ -184,6 +187,15 @@ pub fn layout(outputs: &[OutputGeom]) -> (Pano, Vec<Slice>) {
         yaw0_mm: m[0] + 0.5 * mw,
         horizon_mm: m[1] + HORIZON * mh,
         bounds,
+        outs: {
+            let mut r = [[0.0; 4]; 4];
+            for (k, &i) in order.iter().take(4).enumerate() {
+                let (o, s) = (&outputs[i], &slices[i]);
+                r[k] = [s.origin_mm[0], s.origin_mm[1], s.origin_mm[0] + o.size.0 as f32 * s.mm_per_px[0], s.origin_mm[1] + o.size.1 as f32 * s.mm_per_px[1]];
+            }
+            r
+        },
+        n_outs: order.len().min(4) as u32,
     };
     (pano, slices)
 }
@@ -224,6 +236,8 @@ pub struct FrameUniform {
     pub hues: [[f32; 4]; 2],
     /// x quality (0 flat, 1 shadows, 2 shadows + occlusion), y debug view, z seed
     pub info: [u32; 4],
+    /// every output's desk rect (mm), info.w of them: roses land well inside one
+    pub outs: [[f32; 4]; 4],
 }
 
 #[cfg(test)]

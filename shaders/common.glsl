@@ -17,7 +17,8 @@ layout(std140, set = 0, binding = 0) uniform FrameU {
     vec4 gaze;      // gaze uv now, gaze uv one frame ago
     vec4 pal[16];   // linear palette (config.rs palette_linear)
     vec4 hues[2];   // OKLCh hue (radians) of palette slots 8..15
-    uvec4 info;     // quality, debug view, seed, -
+    uvec4 info;     // quality, debug view, seed, number of outputs
+    vec4 outs[4];   // each output's desk rect (mm): x0, y0, x1, y1, left to right
 } F;
 
 layout(set = 0, binding = 3) uniform sampler2D sceneTex;

@@ -26,7 +26,7 @@ void main() {
     vec2 uv = vuv;
     float Iv = I();
     float calm = F.knobs.x;
-    bool raw = F.info.z == 1u;
+    bool raw = F.info.y == 1u;   // --debug 1 (info.z is the seed)
     vec2 desk = deskOf(uv * F.res.xy);
     vec3 c = textureLod(sceneTex, uv, 0.0).rgb;
 
@@ -42,7 +42,8 @@ void main() {
     if (!raw) {
         // Trails: only what lingers beyond the present frame.
         vec3 tr = texture(trailTex, uv).rgb;
-        vec3 nowb = max(textureLod(sceneTex, uv, 1.0).rgb - 0.06, 0.0);
+        vec3 nowc = textureLod(sceneTex, uv, 0.0).rgb;
+        vec3 nowb = nowc * smoothstep(0.13, 0.2, lum(nowc));
         c += max(tr - nowb, 0.0) * (0.45 + 0.55 * Iv) * (1.0 - calm);
 
         // The moon: six thin rays and a horizontal lens streak that runs

@@ -379,6 +379,25 @@ vec3 water(vec3 rd, float t, vec3 n, float var, float lit, vec3 refl) {
     return mix(c, horizonColor(rd), haze * 0.85);
 }
 
+// Roses mirrored in the water (defined with the roses below).
+vec4 roseReflection(vec3 p, vec3 r, float tWave, float opx);
+
+// Does the ray `off` pixels above P pass over the crest at p (to water much
+// further away, or past the tiles)? It cannot meet water nearer than this
+// pixel's own hit (this lower ray would have met it first), so it is traced
+// from just before t: a short ray.
+bool overCrest(vec3 ro, vec2 P, float off, float opx, vec3 p, float t) {
+    vec3 rd2 = dirOf(P + vec2(0.0, off * opx));
+    float tFlat = rd2.y < -1e-5 ? (p.y - ro.y) / rd2.y : 1e7;
+    float edge = min(max(tFlat, t) * 1.12 + 0.15, SEA_R * 1.5);
+    return traceSea(ro, rd2, t * 0.95, edge) < 0.0;
+}
+
+// Ink just under a crest's silhouette, `d` pixels below it: a line about
+// 1.3 px wide whose top edge sits on the silhouette, both edges ramped by
+// the sub-pixel distance (antialiased without a ray from the far side).
+float crestInk(float d) { return smoothstep(0.0, 0.7, d) * (1.0 - smoothstep(1.3, 2.1, d)); }
+
 // A ray that met the geometric sea at t.
 vec3 nearSea(vec3 ro, vec3 rd, float t, vec2 P, float opx) {
     vec3 p = ro + rd * t;
@@ -390,38 +409,55 @@ vec3 nearSea(vec3 ro, vec3 rd, float t, vec2 P, float opx) {
     vec3 ng = normalize(vec3(-hg.y, 1.0, -hg.z));
     vec3 L = F.moon.xyz;
 
-    // Shadow: does a crest stand between this point and the moon?
+    // Shadow: one ray per pixel to one of two points across the moon's disc,
+    // in a checkerboard: at this resolution it reads as a soft penumbra.
     float lit = 1.0;
-    if (F.info.x >= 1u) lit = seaOccluded(p + ng * 0.03, L, 300.0) ? 0.0 : 1.0;
+    if (F.info.x >= 1u) {
+        vec3 mx = normalize(cross(vec3(0, 1, 0), L)), my = cross(L, mx);
+        float k = float((uint(gl_FragCoord.x) + uint(gl_FragCoord.y)) & 1u) * 2.0 - 1.0;
+        vec2 o = 0.7 * F.moon.w * vec2(0.6, 0.8) * k;
+        lit = seaOccluded(p + ng * 0.03, normalize(L + mx * o.x + my * o.y), 120.0) ? 0.0 : 1.0;
+    }
 
     // Reflection: low rays can meet the back of the next wave.
     vec3 r = reflect(rd, n);
     vec3 refl;
-    float t2 = (F.info.x >= 2u && r.y < 0.2) ? traceSea(p + ng * 0.03, r, 0.02, 60.0) : -1.0;
-    if (t2 > 0.0) {
-        vec3 hg2 = seaHG((p + r * t2).xz);
-        vec3 n2 = normalize(vec3(-hg2.y, 1.0, -hg2.z));
-        vec3 r2 = reflect(r, n2);
-        r2.y = abs(r2.y);
-        refl = mix(pal(BG) * 0.75, skyRefl(normalize(r2), opx), 0.25);
-    } else {
-        r.y = abs(r.y);
-        refl = skyRefl(normalize(r), opx);
+    // Three rays fanned a little up and down: where the next wave starts to
+    // block the sky the edge comes out soft instead of stepped.
+    float t2 = -1.0;
+    vec3 rs = r;
+    rs.y = abs(rs.y);
+    vec3 skyR = skyRefl(normalize(rs), opx);
+    refl = vec3(0);
+    for (int k = -1; k <= 1; k++) {
+        vec3 rk = normalize(r + vec3(0.0, float(k) * 0.012, 0.0));
+        float tk = (F.info.x >= 2u && rk.y < 0.2) ? traceSea(p + ng * 0.03, rk, 0.02, 30.0) : -1.0;
+        if (k == 0) t2 = tk;
+        if (tk > 0.0) {
+            vec3 hg2 = seaHG((p + rk * tk).xz);
+            vec3 r2 = reflect(rk, normalize(vec3(-hg2.y, 1.0, -hg2.z)));
+            r2.y = abs(r2.y);
+            refl += mix(skyRefl(normalize(r2), opx), pal(BG) * 0.75, 0.5) / 3.0;
+        } else {
+            refl += skyR / 3.0;
+        }
     }
+    // Roses mirror off the big waves only: a smooth, swaying reflection.
+    vec4 rosy = roseReflection(p, reflect(rd, ng), t2, opx);
+    refl = mix(refl, rosy.rgb, rosy.a);
     vec3 c = water(rd, t, n, rp.var, lit, refl);
 
-    // Ink along the crests: rays one and two pixels higher pass over this
-    // crest to water much further away (or past the tiles).
-    if (t < 260.0) {
-        float e = 0.0;
-        for (int k = 1; k <= 2; k++) {
-            vec3 rd2 = dirOf(P + vec2(0.0, float(k) * 0.9 * opx));
-            float t3 = traceSea(ro, rd2, 0.0, t * 3.0 + 60.0);
-            float tFlat = rd2.y < -1e-5 ? (p.y - ro.y) / rd2.y : 1e7;
-            if (t3 < 0.0 || t3 > max(tFlat, t) * 1.12 + 0.15) e += 0.5;
+    // Ink along the crests, antialiased: if a ray 2.2 px higher passes over
+    // this crest, bisect for where its silhouette is (to a tenth of a pixel)
+    // and ink by that distance.
+    if (t < 270.0 && overCrest(ro, P, 2.2, opx, p, t)) {
+        float lo = 0.0, hi = 2.2;
+        for (int k = 0; k < 5; k++) {
+            float m = 0.5 * (lo + hi);
+            if (overCrest(ro, P, m, opx, p, t)) hi = m; else lo = m;
         }
-        float near = 1.0 - smoothstep(50.0, 260.0, t);
-        c = mix(c, mix(pal(MUTED), pal(FG), 0.25) * 0.5, e * near * 0.85);
+        float near = 1.0 - smoothstep(120.0, 260.0, t);
+        c = mix(c, mix(pal(MUTED), pal(FG), 0.25) * 0.5, crestInk(0.5 * (lo + hi)) * near * 0.85);
     }
     return c;
 }
@@ -446,21 +482,28 @@ const float ROSE_SLOT = 25.6;   // 40 slots per cycle
 const float ROSE_LIFE = 110.0;
 const float ROSE_LAND = 23.0;
 
+// World units per rose unit (a rose is about a unit across).
+const float ROSE_SCALE = 0.55;
+
 struct Rose {
     bool on;
     float age;
     vec2 sky;     // where the star was (pano)
-    vec2 at;      // centre of the head now (pano)
-    float size;   // head radius (pano units)
-    float squash; // vertical scale (seen from the side once on the water)
+    vec2 at;      // where the rose's base is drawn now (pano)
+    float size;   // pano units per rose unit
     float open;
-    float spin;
     float alpha;
     float landed;
-    float dist;   // eye to the rose, once on the water
-    float line;   // its waterline (pano v)
+    float dist;   // eye to the rose (once on the water)
+    vec3 W;       // its base in the world (once on the water)
     vec2 w0;      // where it landed (sea xz)
+    mat3 R;       // rose -> view (x right, y up, z toward the eye)
+    mat3 Rm;      // the same seen in the water (from below)
 };
+
+mat3 rotX(float a) { float c = cos(a), s = sin(a); return mat3(1, 0, 0, 0, c, s, 0, -s, c); }
+mat3 rotY(float a) { float c = cos(a), s = sin(a); return mat3(c, 0, -s, 0, 1, 0, s, 0, c); }
+mat3 rotZ(float a) { float c = cos(a), s = sin(a); return mat3(c, s, 0, -s, c, 0, 0, 0, 1); }
 
 Rose rose(int j) {
     Rose s;
@@ -473,117 +516,256 @@ Rose rose(int j) {
     if (s.age < 0.0 || s.age > ROSE_LIFE) return s;
     s.on = true;
 
-    // Lands somewhere in front of some monitor, 12-55 units out.
-    vec2 yr = vec2(panoOf(F.canvas.xy).x, panoOf(F.canvas.zw).x);
-    float yaw = mix(min(yr.x, yr.y) + 0.12, max(yr.x, yr.y) - 0.12, h.z);
-    float D = mix(12.0, 55.0, h2.x * h2.x);
-    s.w0 = D * vec2(sin(yaw), cos(yaw));
-    s.sky = vec2(yaw + (h2.y - 0.5) * 0.3, mix(0.13, 0.33, h2.z));
-    if (length(s.sky - panoOfDir(F.moon.xyz)) < 0.14) s.sky.y += 0.16;
+    // Lands well inside one monitor, never near a bezel: the middle 60% of
+    // its width, above its bottom 20%, and 16-60 units out (never right
+    // under the eye). Its star shines in the same monitor's sky, inset the
+    // same way, so the whole fall happens on one screen.
+    int n = max(int(F.info.w), 1);
+    vec4 o = F.outs[min(int(h2.y * float(n)), n - 1)];
+    vec2 sz = o.zw - o.xy;
+    float hz = F.pano.z;
+    float yNear = min(o.w - 0.2 * sz.y, hz + F.pano.w / 16.0 / F.pano.x);
+    float yFar = min(max(hz + F.pano.w / 60.0 / F.pano.x, o.y + 0.2 * sz.y), yNear);
+    vec2 land = vec2(mix(o.x + 0.2 * sz.x, o.z - 0.2 * sz.x, h.z), mix(yFar, yNear, h2.x));
+    vec2 Pl = panoOf(land);
+    float D = F.pano.w / max(-Pl.y, 1e-3);
+    s.w0 = D * vec2(sin(Pl.x), cos(Pl.x));
+    vec2 sky = vec2(
+        clamp(land.x + (h2.z - 0.5) * 0.3 * sz.x, o.x + 0.2 * sz.x, o.z - 0.2 * sz.x),
+        mix(o.y + 0.15 * sz.y, min(hz - 0.1 * sz.y, o.w - 0.25 * sz.y), h.y));
+    // Not on the moon: step aside, still inside the band.
+    vec2 md = deskOfPano(panoOfDir(F.moon.xyz));
+    float mr = F.moon.w / F.pano.x;
+    if (length(sky - md) < 2.5 * mr) {
+        float side = sky.x < md.x ? -1.0 : 1.0;
+        sky.x = clamp(md.x + side * 2.5 * mr, o.x + 0.2 * sz.x, o.z - 0.2 * sz.x);
+        if (length(sky - md) < 2.5 * mr) sky.y = max(o.y + 0.1 * sz.y, md.y - 2.5 * mr);
+    }
+    s.sky = panoOf(sky);
 
-    // Afloat: drifts with the swell, bobs on the real waves.
-    vec2 w = s.w0 + vec2(0.035, -0.05) * max(s.age - ROSE_LAND, 0.0);
+    // Afloat it sways a little sideways and rides the real waves: its base
+    // sits just under the surface, and it sinks at the end.
+    vec2 w = s.w0 + vec2(s.w0.y, -s.w0.x) / D * 0.4 * sin(max(s.age - ROSE_LAND, 0.0) * 0.12);
     vec3 hg = seaHG(w);
-    vec3 W = vec3(w.x, hg.x, w.y);
+    float sink = smoothstep(ROSE_LIFE - 14.0, ROSE_LIFE, s.age);
+    s.W = vec3(w.x, hg.x - 0.06 - 0.7 * sink, w.y);
     vec3 ro = vec3(0.0, F.pano.w, 0.0);
-    s.dist = length(W - ro);
-    vec2 Pw = panoOfDir(normalize(W - ro));
-    float sizeW = 0.55 / s.dist;
-    s.line = Pw.y;
+    s.dist = length(s.W - ro);
+    vec2 Pw = panoOfDir(normalize(s.W - ro));
 
     float u = clamp((s.age - 7.0) / (ROSE_LAND - 7.0), 0.0, 1.0);
     float ux = u * u * (3.0 - 2.0 * u);
     float uy = pow(u, 1.5);
-    vec2 base = Pw + vec2(0.0, sizeW * 0.5);
-    s.at = vec2(mix(s.sky.x, base.x, ux), mix(s.sky.y, base.y, uy));
-    // Sways side to side as it falls.
+    s.at = vec2(mix(s.sky.x, Pw.x, ux), mix(s.sky.y, Pw.y, uy));
     s.at.x += 0.035 * sin(u * TAU * 1.3 + h.z * 6.0) * sin(PI * u);
-    s.size = mix(0.02, sizeW, ux) * mix(0.3, 1.0, smoothstep(3.0, 7.0, s.age));
-    s.squash = mix(0.85, 0.6, ux);
+    s.size = mix(0.016, ROSE_SCALE / s.dist, ux) * mix(0.3, 1.0, smoothstep(3.0, 7.0, s.age));
     s.open = smoothstep(3.0, 7.0, s.age);
     s.landed = smoothstep(ROSE_LAND - 0.2, ROSE_LAND + 0.2, s.age);
-    // Turns slowly while falling; rocks with the wave slope afloat.
-    s.spin = h.y * TAU + 0.6 * sin(s.age * 0.5) * (1.0 - s.landed) + 4.0 * hg.y * s.landed;
-    s.alpha = 1.0 - smoothstep(ROSE_LIFE - 14.0, ROSE_LIFE, s.age);
-    // Sinking: lower into the water at the end.
-    s.at.y -= sizeW * 0.6 * smoothstep(ROSE_LIFE - 14.0, ROSE_LIFE, s.age) * s.landed;
+    s.alpha = 1.0 - smoothstep(ROSE_LIFE - 8.0, ROSE_LIFE, s.age);
+
+    // Orientation. In the air it tumbles; afloat it rocks with the slope of
+    // the water under it, tipped toward the eye so the cup shows.
+    float spinA = h.y * TAU + s.age * 0.5;
+    float pitchA = 0.5 + 0.45 * sin(s.age * 0.7 + h.z * 5.0);
+    float rollA = 0.45 * sin(s.age * 0.9 + h.x * 7.0);
+    vec2 fwd = normalize(w), right = vec2(fwd.y, -fwd.x);
+    float spinW = h.y * TAU + 0.03 * s.age;
+    float pitchW = 0.42 - 1.6 * atan(dot(hg.yz, fwd));
+    float rollW = -1.6 * atan(dot(hg.yz, right));
+    float lt = s.landed;
+    float spin = mix(spinA, spinW, lt), pitch = mix(pitchA, pitchW, lt), roll = mix(rollA, rollW, lt);
+    s.R = rotX(pitch) * rotZ(roll) * rotY(spin);
+    s.Rm = rotX(-pitch) * rotZ(roll) * rotY(spin);
     return s;
 }
 
-// One rose in its own units (1 = outer petal radius, y up), drawn like the
-// moon: layers of round petals laid over each other from the outside in
-// (painter's order, so each tucks over the last), each lighter at its lip
-// and inked with a rolled edge; a tight spiral at the heart. While it is in
-// the air a stem with one leaf hangs below, in ink. Returns colour, cover.
-vec4 roseHead(vec2 q, float open, float spin, float px, float stem) {
-    vec3 acc = pal(ACCENT) * 0.72;
-    vec3 ink = pal(BG) * 0.5;
-    vec3 col = vec3(0);
-    float alpha = 0.0;
+// The roses' state, worked out once per pixel at the top of main.
+const int ROSES = 6;
+Rose gRoses[ROSES];
 
-    if (stem > 0.0 && q.y < -0.3 && q.y > -2.6 && abs(q.x) < 1.2) {
-        float xs = 0.12 * (q.y + 0.5) * (q.y + 0.5);
-        float l = line(abs(q.x - xs) / px, 1.1);
-        // The leaf: an almond off the stem, with its midrib.
-        vec2 lp = q - vec2(0.12 * 0.81, -1.4);
-        vec2 lq = mat2(0.8, 0.6, -0.6, 0.8) * lp;
-        float lw = 0.17 * sin(PI * clamp(lq.x / 0.7, 0.0, 1.0));
-        float inLeaf = step(0.0, lq.x) * step(lq.x, 0.7);
-        float leafEdge = line(abs(abs(lq.y) - lw) / px, 0.9) * inLeaf;
-        float leafFill = (1.0 - smoothstep(lw - px, lw + px, abs(lq.y))) * inLeaf;
-        float rib = line(abs(lq.y) / px, 0.5) * leafFill * smoothstep(0.65, 0.4, lq.x);
-        vec3 lineC = pal(MUTED) * 0.7;
-        col = mix(col, pal(BG) * 1.2, leafFill);
-        alpha = max(alpha, leafFill);
-        float lines = max(l, max(leafEdge, rib * 0.7)) * stem;
-        col = mix(col, lineC, lines);
-        alpha = max(alpha, lines);
-        alpha *= stem;
-    }
+// The rose as an object: petals are discs in their own planes round a cup
+// (outer ones splayed, inner ones upright), a closed heart, and while it is
+// in the air a stem and a leaf. For each pixel the view ray (orthographic:
+// a rose is small) is intersected with every petal; the nearest wins, the
+// one behind shows through its antialiased edge, and ink follows the
+// nearest petal's rim. Cel light from the moon (`Lv`, view space): faces
+// toward it in a lighter tone, petals lit from behind glow toward the lip.
+// `q`: view-plane position in rose units, `px`: rose units per pixel.
+// Returns colour and cover; `zv` is the nearest hit's view depth (toward
+// the eye, rose units).
+vec4 rose3D(vec2 q, mat3 R, float open, float px, float stem, vec3 Lv, out float zv) {
+    zv = -1e3;
+    if (length(q) > 3.2) return vec4(0);
+    mat3 Rt = transpose(R);
+    vec3 dl = Rt * vec3(0, 0, -1);
+    vec3 ol = Rt * vec3(q, 4.0);
+    vec3 ex = Rt * vec3(1, 0, 0), ey = Rt * vec3(0, 1, 0);
+    vec3 Ll = Rt * Lv;
+    vec3 acc = pal(ACCENT);
+    vec3 ink = pal(BG) * 0.45;
+    float finer = smoothstep(30.0, 70.0, 1.0 / px);
 
-    if (length(q) > 1.1) return vec4(col, alpha);
+    float t1 = 1e9, t2 = 1e9, a1 = 0.0, a2 = 0.0, e1 = 1e3;
+    vec3 c1 = vec3(0), c2 = vec3(0);
     const int COUNT[4] = int[](5, 5, 4, 3);
-    const float PR[4] = float[](0.5, 0.4, 0.3, 0.2);
-    const float CD[4] = float[](0.5, 0.33, 0.2, 0.1);
-    for (int i = 0; i < 4; i++) {
-        int n = COUNT[i];
+    const float PR[4] = float[](0.5, 0.42, 0.34, 0.26);
+    const float CD[4] = float[](0.36, 0.26, 0.16, 0.07);
+    const float BY[4] = float[](0.0, 0.07, 0.14, 0.2);
+    const float LEAN[4] = float[](1.2, 0.85, 0.52, 0.25);
+    for (int i = 0; i < 5; i++) {
+        int n = i < 4 ? COUNT[i] : (stem > 0.0 ? 1 : 0);
         for (int j = 0; j < n; j++) {
-            float ang = spin + (float(j) + 0.5 * float(i)) * TAU / float(n) + 0.3 * float(i);
-            vec2 rdir = vec2(cos(ang), sin(ang));
-            vec2 dq = q - CD[i] * open * rdir;
-            // A petal is a little wider than it is long.
-            vec2 pq = vec2(dot(dq, rdir), dot(dq, vec2(-rdir.y, rdir.x)) / 1.15);
-            float pr = PR[i] * mix(0.55, 1.0, open);
-            float d = length(pq);
-            if (d > pr + 2.0 * px) continue;
-            float cov = 1.0 - smoothstep(pr - px, pr + px, d);
-            float lip = smoothstep(0.25, 1.0, d / pr);
-            vec3 f = acc * mix(0.42, 1.0, lip) * pow(0.82, float(i));
-            float moonward = smoothstep(0.0, 0.8, dot(rdir, vec2(0.6, 0.8)));
-            f = mix(f, mix(acc, pal(FG) * 0.75, 0.45), moonward * smoothstep(0.75, 1.0, d / pr) * 0.5);
-            col = mix(col, f, cov);
-            alpha = max(alpha, cov);
-            float e = line(abs(d - pr) / px, 0.9);
-            float roll = line(abs(d - pr * 0.84) / px, 0.6) * smoothstep(-0.1, 0.3, pq.x / pr) * 0.6;
-            col = mix(col, ink, max(e, roll) * 0.9);
+            vec3 c, tng, u;
+            float A, B;
+            if (i < 4) {
+                float phi = (float(j) + 0.5 * float(i)) * TAU / float(n) + 0.37 * float(i);
+                vec3 radial = vec3(cos(phi), 0.0, sin(phi));
+                tng = vec3(-sin(phi), 0.0, cos(phi));
+                float lean = LEAN[i] * mix(0.2, 1.0, open);
+                u = radial * sin(lean) + vec3(0, cos(lean), 0);
+                float pr = PR[i] * mix(0.6, 1.0, open);
+                c = radial * CD[i] * mix(0.35, 1.0, open) + vec3(0, BY[i], 0) + u * pr * 0.85;
+                A = pr * 1.05;
+                B = pr;
+            } else {
+                // The leaf, off the stem.
+                tng = normalize(vec3(0.3, 0.0, 1.0));
+                u = normalize(vec3(0.8, 0.5, -0.24));
+                c = vec3(0.05, -0.75, 0.04) + u * 0.32;
+                A = 0.13;
+                B = 0.34;
+            }
+            vec3 np = cross(tng, u);
+            float dn = dot(dl, np);
+            if (abs(dn) < 1e-4) continue;
+            float t = dot(c - ol, np) / dn;
+            vec3 rel = ol + dl * t - c;
+            float s = dot(rel, tng), w = dot(rel, u);
+            // The lip comes to a soft point.
+            float Bt = B * (1.0 + 0.12 * smoothstep(0.2, 1.0, w / B) * max(1.0 - abs(s) / A, 0.0));
+            float f = length(vec2(s / A, w / Bt));
+            vec3 Px = ex - dl * dot(ex, np) / dn, Py = ey - dl * dot(ey, np) / dn;
+            vec2 gf = vec2(s / (A * A), w / (Bt * Bt)) / max(f, 1e-4);
+            vec2 gs = vec2(gf.x * dot(Px, tng) + gf.y * dot(Px, u), gf.x * dot(Py, tng) + gf.y * dot(Py, u));
+            float gpx = max(length(gs) * px, 1e-5);
+            float edge = (1.0 - f) / gpx;
+            if (edge < -1.5) continue;
+            float cov = clamp(edge + 0.5, 0.0, 1.0);
+            vec3 nf = dn < 0.0 ? np : -np;
+            float ndl = dot(nf, Ll);
+            vec3 col;
+            if (i < 4) {
+                float layer = pow(0.82, float(i));
+                col = mix(acc * 0.42, acc * 0.82, smoothstep(0.02, 0.1, ndl)) * layer;
+                // Lit from behind: the petal glows toward its lip.
+                col += acc * 0.4 * smoothstep(0.05, 0.35, -ndl) * smoothstep(0.45, 1.0, f);
+                // The rolled lip: a light stroke just inside the top edge.
+                float lip = (0.86 - f) / gpx;
+                col = mix(col, mix(acc, pal(FG), 0.5) * 0.9,
+                          line(abs(lip), 0.7) * smoothstep(0.25, 0.7, w / Bt) * finer * 0.8);
+            } else {
+                col = mix(pal(SURFACE), pal(RAISED), smoothstep(0.0, 0.1, ndl));
+                col = mix(col, pal(MUTED) * 0.6, line(abs(s) / (gpx * A), 0.5) * step(0.0, w) * finer);
+            }
+            if (t < t1) {
+                t2 = t1; c2 = c1; a2 = a1;
+                t1 = t; c1 = col; a1 = cov; e1 = edge;
+            } else if (t < t2) {
+                t2 = t; c2 = col; a2 = cov;
+            }
         }
     }
-    float rr = length(q);
-    float RH = 0.16 * mix(0.6, 1.0, open);
-    if (rr < RH + px) {
-        col = mix(col, acc * 0.38, 1.0 - smoothstep(RH - px, RH + px, rr));
-        float s = rr / RH * 1.8 - (atan(q.y, q.x) - spin) / TAU;
-        float dArm = min(fract(s), 1.0 - fract(s)) * RH / 1.8 / px;
-        col = mix(col, ink, line(dArm, 0.8) * 0.9);
+    // The heart: a closed bud with a spiral seam.
+    vec3 cs = vec3(0.0, 0.2 + 0.06 * open, 0.0);
+    float rH = 0.14 * mix(0.8, 1.0, open);
+    vec3 oc = ol - cs;
+    float b = dot(oc, dl);
+    float perp = sqrt(max(dot(oc, oc) - b * b, 0.0));
+    float eH = (rH - perp) / px;
+    if (eH > -1.5) {
+        float tH = -b - sqrt(max(rH * rH - perp * perp, 0.0));
+        vec3 hp = ol + dl * tH - cs;
+        float s = (1.0 - hp.y / rH) * 1.5 - atan(hp.z, hp.x) / TAU;
+        float arm = min(fract(s), 1.0 - fract(s)) * rH / 1.5 / px;
+        vec3 col = mix(acc * 0.3, ink, line(arm, 0.7) * finer);
+        col += acc * 0.25 * smoothstep(0.0, 0.4, dot(normalize(hp), Ll));
+        float cov = clamp(eH + 0.5, 0.0, 1.0);
+        if (tH < t1) {
+            t2 = t1; c2 = c1; a2 = a1;
+            t1 = tH; c1 = col; a1 = cov; e1 = eH;
+        } else if (tH < t2) {
+            t2 = tH; c2 = col; a2 = cov;
+        }
     }
+    vec3 col = mix(c2, c1, a1);
+    float alpha = a1 + (1.0 - a1) * a2;
+    // Ink on the nearest rim: heavier where nothing of the rose is behind.
+    float inkL = line(abs(e1), a2 > 0.5 ? 0.75 : 1.3);
+    col = mix(col, ink, inkL * 0.95);
+    alpha = max(alpha, inkL);
+
+    // The stem, behind it all, while it falls.
+    if (stem > 0.0 && alpha < 1.0) {
+        float d = 1e3;
+        vec2 prev = (R * vec3(0.0, 0.05, 0.0)).xy;
+        for (int k = 1; k <= 4; k++) {
+            float fk = float(k);
+            vec2 cur = (R * vec3(0.06 * sin(fk * 1.1) * fk * 0.3, 0.05 - fk * 0.5, 0.03 * fk)).xy;
+            vec2 pa = q - prev, ba = cur - prev;
+            d = min(d, length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)));
+            prev = cur;
+        }
+        float l = line(d / px, 1.1) * stem;
+        col = mix(pal(MUTED) * 0.7, col, alpha);
+        alpha = alpha + (1.0 - alpha) * l;
+    }
+    zv = 4.0 - t1;
     return vec4(col, alpha);
 }
 
-vec3 roses(vec3 c, vec2 P, float opx, float depth, bool onSea, vec3 hp) {
+// The moon as seen from the rose, in view space: mostly behind it.
+vec3 roseLight(vec2 at) {
+    vec2 m = panoOfDir(F.moon.xyz);
+    float dy = m.x - at.x;
+    return normalize(vec3(sin(dy), 0.3 + (m.y - at.y), -cos(dy)));
+}
+
+// The roses seen in the water at p along the reflected ray r: each rose
+// afloat is taken as the vertical plane through it facing the eye, and the
+// point the ray meets there is looked up on the rose seen from below. The
+// waves bend r, so the reflection ripples by itself. `tWave`: where r met
+// another wave (or -1).
+vec4 roseReflection(vec3 p, vec3 r, float tWave, float opx) {
+    vec4 acc = vec4(0);
+    for (int j = 0; j < ROSES; j++) {
+        Rose s = gRoses[j];
+        if (!s.on || s.landed <= 0.0) continue;
+        vec3 nb = normalize(vec3(s.W.x, 0.0, s.W.z));
+        float dn = dot(r, nb);
+        if (dn <= 1e-4) continue;
+        float tb = dot(s.W - p, nb) / dn;
+        if (tb <= 0.0 || (tWave > 0.0 && tWave < tb)) continue;
+        vec3 hb = p + r * tb - s.W;
+        vec3 rgt = normalize(vec3(nb.z, 0.0, -nb.x));
+        vec2 q = vec2(dot(hb, rgt), hb.y) / ROSE_SCALE;
+        float zv;
+        vec4 c = rose3D(q, s.Rm, s.open, 2.0 * opx / s.size, 0.0, roseLight(s.at), zv);
+        float a = c.a * 0.55 * s.landed * s.alpha;
+        acc.rgb = mix(acc.rgb, c.rgb * 0.7, a);
+        acc.a = max(acc.a, a);
+    }
+    return acc;
+}
+
+// `deskRaw`: this pixel before the warp. The warp moves each rose as a
+// whole (by its displacement at the rose) instead of shearing it.
+vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, float depth, bool onSea, vec3 hp) {
     vec3 ro = vec3(0.0, F.pano.w, 0.0);
-    for (int j = 0; j < 6; j++) {
-        Rose s = rose(j);
+    for (int j = 0; j < ROSES; j++) {
+        Rose s = gRoses[j];
         if (!s.on) continue;
+        vec2 cd = deskOfPano(s.at);
+        vec2 P = raw ? panoOf(deskRaw) : panoOf(deskRaw + warp(cd, moonDesk) - cd);
 
         // The star it was: brightens, turns pink, gives way to the bloom.
         float sb = smoothstep(0.0, 2.5, s.age) * (1.0 - smoothstep(4.0, 6.5, s.age));
@@ -594,46 +776,93 @@ vec3 roses(vec3 c, vec2 P, float opx, float depth, bool onSea, vec3 hp) {
             c += mix(pal(FG), pal(ACCENT), smoothstep(1.0, 4.0, s.age)) * sb * (glow + 0.4 * rays);
         }
 
-        // Rings where it lands, on the water itself (so in perspective).
-        float since = s.age - ROSE_LAND;
-        if (onSea && since > 0.0 && since < 9.0) {
-            float dd = length(hp.xz - s.w0);
+        // On the water (in perspective): rings where it landed, then small
+        // ones running off its rim as it rocks.
+        if (onSea && s.landed > 0.0) {
+            float dd = length(hp.xz - s.W.xz);
             vec3 rdh = normalize(hp - ro);
             float fpw = length(hp - ro) * opx / max(-rdh.y, 0.02);
+            float since = s.age - ROSE_LAND;
             for (int m = 0; m < 3; m++) {
-                float R = 1.1 * (since - float(m) * 0.7);
-                if (R <= 0.0) continue;
+                float R = 0.32 * (since - float(m) * 0.6);
+                if (R <= 0.0 || since > 5.0) continue;
                 float l = 1.0 - smoothstep(0.04, 0.04 + 1.2 * fpw, abs(dd - R));
-                c = mix(c, pal(ACCENT) * 0.55, l * (1.0 - since / 9.0) * 0.7);
+                c = mix(c, pal(ACCENT) * 0.55, l * (1.0 - since / 5.0) * 0.7);
+            }
+            for (int m = 0; m < 2; m++) {
+                float ph = fract(s.age * 0.3 + float(m) * 0.5);
+                float R = ROSE_SCALE * (0.75 + 0.9 * ph);
+                float l = 1.0 - smoothstep(0.02, 0.02 + 1.2 * fpw, abs(dd - R));
+                c = mix(c, mix(pal(MUTED), pal(ACCENT), 0.35) * 0.5, l * (1.0 - ph) * 0.5 * s.alpha * s.landed);
             }
         }
 
         if (s.open <= 0.0) continue;
-        // Reflection first, below its waterline, broken by the swell.
-        if (onSea && s.landed > 0.0 && P.y < s.line) {
-            vec2 pr = vec2(P.x + 0.15 * s.size * sin((s.line - P.y) / s.size * 9.0 + T() * 2.0), 2.0 * s.line - P.y);
-            vec2 q2 = (pr - s.at) / s.size;
-            q2.y /= s.squash;
-            vec4 rr = roseHead(q2, s.open, s.spin, opx / s.size, 0.0);
-            c = mix(c, rr.rgb * 0.55, rr.a * 0.5 * s.landed * s.alpha);
-        }
-        // Afloat, a nearer crest hides it (the ray tracer's depth).
-        if (s.landed > 0.5 && depth < s.dist - 0.7) continue;
         vec2 q = (P - s.at) / s.size;
-        q.y /= s.squash;
-        vec4 rh = roseHead(q, s.open, s.spin, opx / s.size, 1.0 - s.landed);
-        c = mix(c, rh.rgb, rh.a * s.alpha);
+        float zv;
+        vec4 rh = rose3D(q, s.R, s.open, opx / s.size, 1.0 - s.landed, roseLight(s.at), zv);
+        float a = rh.a * s.alpha;
+        // Afloat, the water in front hides what is under it or behind a
+        // passing crest (the ray tracer's depth against the petal's).
+        if (s.landed > 0.0) {
+            float roseDepth = s.dist - zv * ROSE_SCALE;
+            a *= mix(1.0, smoothstep(-0.04, 0.04, depth - roseDepth), s.landed);
+        }
+        c = mix(c, rh.rgb, a);
+
+        // Sparkles round a bloom, twinkling on twos (big enough flowers only).
+        if (s.size / opx > 30.0) {
+            for (int m = 0; m < 3; m++) {
+                vec3 hm = hash33(vec3(float(j), float(m), floor(T() / 2.5)));
+                vec2 sp = s.at + (hm.xy * 2.0 - 1.0) * s.size * vec2(1.5, 1.0) + vec2(0.0, 0.4 * s.size);
+                float tw = pow(sin(PI * fract(T() / 2.5 + hm.z)), 3.0) * step(0.5, fract(onTwos() * 6.0 + hm.z));
+                vec2 dd = abs(P - sp) / opx;
+                float star = exp(-dd.x / 0.7) * exp(-dd.y / 5.0) + exp(-dd.y / 0.7) * exp(-dd.x / 5.0);
+                c += mix(pal(FG), pal(ACCENT), 0.5) * star * tw * 0.5 * s.alpha * s.open;
+            }
+        }
     }
     return c;
 }
 
+// Crest lines further out, where the ray-traced ink fades: dashes along the
+// crests of the two long swells, in perspective on the water, until crests
+// come closer together than a few pixels. On the moon's road they catch its
+// light. Called in uniform control flow (screen derivatives).
+vec3 crestDashes(vec3 c, vec3 p, vec3 rd, float t, vec2 P) {
+    float amt = 0.0;
+    for (int i = 0; i < 2; i++) {
+        vec4 w = GEOW[i];
+        float k = TAU / w.x;
+        vec2 dir = vec2(-sin(w.z), -cos(w.z));
+        float ph = k * dot(dir, p.xz) - waveOm(k) * T() + w.w;
+        float fw = max(fwidth(ph), 1e-5);
+        float dph = abs(mod(ph - 0.5 * PI + PI, TAU) - PI);
+        float l = line(dph / fw, 0.6);
+        // Broken into dashes along the crest, drifting slowly.
+        float along = dot(vec2(-dir.y, dir.x), p.xz) / (w.x * 0.9);
+        l *= smoothstep(0.42, 0.5, vnoise(vec2(along * 2.0 + T() * 0.05, floor((ph - 0.5 * PI) / TAU + 0.5) * 3.7 + float(i) * 11.0)));
+        float spacing = TAU / fw;
+        l *= smoothstep(4.0, 9.0, spacing);
+        amt = max(amt, l * (i == 0 ? 1.0 : 0.6));
+    }
+    // Where the ray-traced ink still works, leave the crests to it.
+    amt *= smoothstep(70.0, 180.0, t);
+    vec2 mp = panoOfDir(F.moon.xyz);
+    float road = exp(-pow((P.x - mp.x) / (0.03 + 1.6 * abs(rd.y)), 2.0));
+    vec3 lc = mix(mix(pal(MUTED), pal(FG), 0.25) * 0.5, mix(pal(ACCENT), pal(FG), 0.3) * 0.9, road);
+    return mix(c, lc, amt * 0.8);
+}
+
 // ------------------------------------------------------------------ main
 void main() {
+    for (int j = 0; j < ROSES; j++) gRoses[j] = rose(j);
     vec2 outPx = gl_FragCoord.xy * F.res.xy * F.sres.zw;
     vec2 desk = deskOf(outPx);
     vec3 L = F.moon.xyz;
     vec2 moonDesk = deskOfPano(panoOfDir(L));
     bool raw = F.info.y == 1u;
+    vec2 deskRaw = desk;
     if (!raw) desk = warp(desk, moonDesk);
     vec2 P = panoOf(desk);
     vec3 rd = dirOf(P);
@@ -658,7 +887,8 @@ void main() {
     // The horizon, one hairline across every monitor.
     c += pal(MUTED) * 0.06 * line(abs(P.y) / opx, 0.7);
 
-    c = roses(c, P, opx, depth, onSea, ro + rd * min(depth, 1e5));
+    if (onSea) c = crestDashes(c, ro + rd * depth, rd, depth, P);
+    c = roses(c, P, deskRaw, moonDesk, raw, opx, depth, onSea, ro + rd * min(depth, 1e5));
 
     // Form constant: rings around the moon, flowing inward; a trace of them
     // always, strong in episodes.

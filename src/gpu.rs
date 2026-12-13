@@ -6,7 +6,7 @@
 //!              (rt.rs: a BLAS of sea tiles, a TLAS per target rebuilt
 //!              each frame) into an RGBA16F image whose mip chain is then
 //!              built with blits (the halo/bloom source)
-//!   trail      half-resolution feedback buffer: tracers and afterimages
+//!   trail      full-resolution feedback buffer: tracers and afterimages
 //!   composite  halos, the moon's starburst and lens streak, trails, hue drift, visual snow, safety
 //!              limiter, dither, sRGB encode -> the swapchain or headless image
 use anyhow::{Context, Result, anyhow, bail};
@@ -477,7 +477,7 @@ impl Gpu {
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST,
         )?;
-        let te = scaled(scale * 0.5);
+        let te = scaled(scale);
         let tu = vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_DST;

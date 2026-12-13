@@ -80,7 +80,8 @@ pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> Fram
         },
         pal: *pal,
         hues: hues(pal),
-        info: [f.quality, f.debug, cfg.seed as u32, 0],
+        info: [f.quality, f.debug, cfg.seed as u32, f.pano.n_outs],
+        outs: f.pano.outs,
     }
 }
 

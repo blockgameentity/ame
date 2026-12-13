@@ -22,19 +22,27 @@ clock, so all monitors show the same instant.
   it crosses and the shader marches the waves inside them, so the waves move
   every frame while the BVH never changes. From that:
   - crests hide the water behind them;
-  - the ink on a crest is where a ray one or two pixels higher passes over it;
-  - a shadow ray toward the low moon finds the crests that shade the water
+  - the ink on a crest is where a ray a couple of pixels higher passes over
+    it; bisecting finds the silhouette to a tenth of a pixel, so the line is
+    antialiased;
+  - a shadow ray toward the low moon (to one of two points across its disc,
+    in a checkerboard: a soft penumbra) finds the crests that shade the water
     behind them, which breaks the moon's road into strokes;
-  - a reflection ray can meet the back of the next wave.
+  - reflection rays (three, fanned) can meet the back of the next wave.
   Beyond the tiles the sea is a plane whose ripples become roughness once
   they are smaller than a pixel, so the road widens toward the horizon on its
   own.
 - **The sky** turns slowly (one turn in about two hours), with a grainy Milky
   Way, twinkling stars, shooting stars and soft wisps streaming past the moon.
-- **Roses.** A star brightens, turns pink and blooms; the rose falls with its
-  stem and a leaf, swaying; it lands with rings on the water, floats on the
-  ray-traced waves (bobbing, mirrored, hidden by nearer crests), drifts in and
-  sinks. One can start every 25.6 s; most slots get one.
+- **Roses.** A star brightens, turns pink and blooms; the rose falls,
+  tumbling, with its stem and a leaf, and lands with rings on the water. Each
+  is a small 3D object: petals are tilted discs round a cup, traced per pixel,
+  depth-sorted and cel-lit from the moon (glowing at the lip where it is
+  backlit). Afloat it rocks with the slope of the real waves, sits partly
+  under the surface, is hidden by crests passing in front, and its reflection
+  is what the sea's reflection rays meet, so the waves break it up. It drifts
+  and sinks. One can start every 25.6 s; most slots get one, and they land
+  well inside a monitor, away from the bezels and the near foreground.
 
 ## Episodes
 
@@ -122,6 +130,6 @@ Unix epoch (or small numbers), `--intensity` overrides the schedule,
 
 Per frame and output: the TLAS is rebuilt, then fragment passes for the scene
 (`shaders/scene.frag`, ray queries), its mip chain by blits (the halo
-source), a half-resolution trail feedback buffer (`trail.frag`), and the
+source), a full-resolution trail feedback buffer (`trail.frag`), and the
 composite (`composite.frag`: halos, starburst, trails, hue drift, visual snow,
 vignette, limiter, dithered sRGB).
