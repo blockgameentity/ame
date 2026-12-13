@@ -37,14 +37,14 @@ void main() {
         vec3 m = textureLod(sceneTex, uv, float(i + 2)).rgb;
         bloom += max(m - 0.05, 0.0) * bw[i];
     }
-    c += bloom * (0.5 + 0.4 * Iv);
+    c += bloom * (0.42 + 0.28 * Iv);
 
     if (!raw) {
         // Trails: only what lingers beyond the present frame.
         vec3 tr = texture(trailTex, uv).rgb;
         vec3 nowc = textureLod(sceneTex, uv, 0.0).rgb;
         vec3 nowb = nowc * smoothstep(0.13, 0.2, lum(nowc));
-        c += max(tr - nowb, 0.0) * (0.45 + 0.55 * Iv) * (1.0 - calm);
+        c += max(tr - nowb, 0.0) * (0.3 + 0.4 * Iv) * (1.0 - calm);
 
         // The moon: six thin rays and a horizontal lens streak that runs
         // across every monitor (desk mm, so it is one line on the desk).
@@ -52,7 +52,7 @@ void main() {
         float rmm = F.moon.w / F.pano.x;
         vec2 d = (desk - md) / rmm;
         float r = length(d);
-        float g = (0.4 + 0.6 * Iv) * (1.0 - calm);
+        float g = (0.3 + 0.45 * Iv) * (1.0 - calm);
         if (r > 1.0) {
             float th = atan(d.y, d.x) + T() * 0.004;
             float rays = pow(abs(cos(3.0 * th)), 90.0) * exp(-(r - 1.0) / 2.2);
@@ -71,7 +71,7 @@ void main() {
         float h = mixAngle(anchorHue(k0), anchorHue(k1), smoothstep(0.0, 1.0, fract(ph)));
         float L = lab.x;
         float w = mix(0.35, 1.0, smoothstep(0.17, 0.30, L)) * (1.0 - smoothstep(0.55, 0.8, L));
-        float ct = (0.01 + 0.03 * Iv) * w * (1.0 - calm);
+        float ct = (0.008 + 0.022 * Iv) * w * (1.0 - calm);
         lab.yz += ct * vec2(cos(h), sin(h));
 
         // Visual snow: per-frame grain, stronger in the dark, in wandering
@@ -82,11 +82,11 @@ void main() {
         vec3 r2 = hashu(uvec3(fc / 2u, fr * 7u + 3u));
         float n = mix(r1.x + r1.y - 1.0, r2.x + r2.y - 1.0, step(r1.z, 0.3));
         float cluster = 0.8 + 0.4 * snoise(vec3(desk / 40.0, T() * 0.25));
-        float sigma = mix(0.028, 0.010, smoothstep(0.15, 0.6, L)) * F.knobs.y * cluster * (1.0 - 0.7 * calm);
+        float sigma = mix(0.021, 0.0075, smoothstep(0.15, 0.6, L)) * F.knobs.y * cluster * (1.0 - 0.7 * calm);
         lab.x += n * sigma * 2.45;
         if (r2.z < 0.06) {
             float hh = anchorHue(int(r1.z * 8.0) % 8);
-            lab.yz += 0.035 * abs(n) * 2.0 * vec2(cos(hh), sin(hh)) * (1.0 - calm);
+            lab.yz += 0.026 * abs(n) * 2.0 * vec2(cos(hh), sin(hh)) * (1.0 - calm);
         }
         if (r1.z > 0.9999) lab.x += 0.05 * (1.0 - calm);
     }

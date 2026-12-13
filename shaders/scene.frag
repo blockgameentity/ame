@@ -198,8 +198,8 @@ vec2 warp(vec2 desk, vec2 focus) {
     // The moon stays round: the flow goes around its disc.
     float dm = length(desk - focus) / (F.moon.w / F.pano.x);
     d *= smoothstep(1.25, 3.0, dm);
-    float amp = (0.4 + 1.8 * I) * (1.0 - calm());
-    float br = sin(F.slow.x) * (0.0015 + 0.006 * I) * (1.0 - calm());
+    float amp = (0.3 + 1.3 * I) * (1.0 - calm());
+    float br = sin(F.slow.x) * (0.0011 + 0.0045 * I) * (1.0 - calm());
     return desk + d * amp + (desk - focus) * br;
 }
 
@@ -896,7 +896,7 @@ void main() {
         float r = length(desk - moonDesk) / (F.moon.w / F.pano.x);
         float rings = cos(TAU * 4.0 * log(max(r, 1e-3)) + TAU * 0.2 * T());
         float mask = smoothstep(1.15, 1.6, r) * (1.0 - smoothstep(3.5, 11.0, r));
-        c *= 1.0 + (0.02 + gate() * 0.22) * rings * mask;
+        c *= 1.0 + (0.015 + gate() * 0.16) * rings * mask;
     }
 
     if (F.info.y == 2u) c = vec3(min(depth, 1e4) / 300.0);

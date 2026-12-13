@@ -228,8 +228,6 @@ pub struct FrameUniform {
     pub slow: [f32; 4],
     /// x calm (0..1), y snow gain, z form-constant gate, w (unused)
     pub knobs: [f32; 4],
-    /// gaze (uv) now and one frame ago, for afterimages
-    pub gaze: [f32; 4],
     /// linear-light palette
     pub pal: [[f32; 4]; 16],
     /// OKLCh hue (radians) of palette slots 8..15, for the hue drift and snow

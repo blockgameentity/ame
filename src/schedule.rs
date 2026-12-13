@@ -60,31 +60,6 @@ pub fn intensity(t: f64, seed: u64) -> f64 {
 }
 
 /// Phases that would lose precision as f32 seconds, folded on the CPU.
-/// The virtual eye's gaze offset on the desk (mm): it rests, then jumps
-/// (a saccade, 60 ms) every 1.5-4.5 s to somewhere within a few cm, further
-/// at higher intensity. Afterimages stay where they were on the retina, so
-/// at each jump the trails slide across the picture (palinopsia).
-pub fn gaze_mm(t: f64, seed: u64) -> [f64; 2] {
-    const SLOT: f64 = 3.0;
-    const MOVE: f64 = 0.06;
-    let target = |k: i64| -> [f64; 2] {
-        let k = k as u64;
-        let i = intensity(k as f64 * SLOT, seed);
-        let r = (6.0 + 34.0 * i) * hash(k, seed + 11).sqrt();
-        let a = TAU * hash(k, seed + 12);
-        [r * a.cos(), 0.45 * r * a.sin()]
-    };
-    let slot = (t / SLOT).floor();
-    let k = slot as i64;
-    // Each slot's jump happens at a hashed moment in it.
-    let at = slot * SLOT + SLOT * hash(k as u64, seed + 13);
-    let (from, to, u) = if t < at { (target(k - 2), target(k - 1), 1.0) } else { (target(k - 1), target(k), (t - at) / MOVE) };
-    let s = smooth(u);
-    // Fixational drift on top.
-    let d = [0.8 * (t * 0.9).sin(), 0.6 * (t * 1.3 + 1.0).sin()];
-    [from[0] + (to[0] - from[0]) * s + d[0], from[1] + (to[1] - from[1]) * s + d[1]]
-}
-
 pub struct Slow {
     pub breath: f32,
     pub drift: f32,

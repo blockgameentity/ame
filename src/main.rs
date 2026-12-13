@@ -66,18 +66,6 @@ pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> Fram
             // Which 1024 s cycle time.x is in: seeds what repeats per cycle.
             (f.t / 1024.0).floor() as f32,
         ],
-        gaze: {
-            // Gaze in this output's uv: now and one frame ago.
-            let size = [f.slice.mm_per_px[0] as f64 * f.width as f64, f.slice.mm_per_px[1] as f64 * f.height as f64];
-            let (g0, g1) = (schedule::gaze_mm(f.t, cfg.seed), schedule::gaze_mm(f.t - f.dt as f64, cfg.seed));
-            let k = (1.0 - f.calm as f64) * if f.debug == 1 { 0.0 } else { 1.0 };
-            [
-                (0.5 + k * g0[0] / size[0]) as f32,
-                (0.5 + k * g0[1] / size[1]) as f32,
-                (0.5 + k * g1[0] / size[0]) as f32,
-                (0.5 + k * g1[1] / size[1]) as f32,
-            ]
-        },
         pal: *pal,
         hues: hues(pal),
         info: [f.quality, f.debug, cfg.seed as u32, f.pano.n_outs],

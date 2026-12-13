@@ -3,8 +3,8 @@
 A live wallpaper for Wayland: a big moon over the night sea, drawn as anime
 line art, with the sea ray-traced on the GPU. Now and then a star blooms into
 a rose, falls, and floats on the waves. Over it all, the way someone with HPPD
-(hallucinogen persisting perception disorder) sees: visual snow, trails and
-afterimages, echoing outlines, a surface that breathes, halos and a starburst
+(hallucinogen persisting perception disorder) sees: visual snow, trails,
+echoing outlines, a surface that breathes, halos and a starburst
 on the moon, rings around it, slowly drifting hue.
 
 Every monitor is a slice of one panorama, laid out on the desk in
@@ -48,9 +48,7 @@ clock, so all monitors show the same instant.
 
 Most of the time the effects are a low, slowly wandering background. Every
 18-minute slot has an 85% chance of an episode: about 90 s to rise, 1 to 2.5
-minutes held, 3 minutes to fade. The virtual eye also jumps (saccades) every
-few seconds; afterimages stay where they were on the retina, so trails slide
-across the picture, further at higher intensity.
+minutes held, 3 minutes to fade.
 
 Brightness is capped in the composite pass (a soft limiter on luminance) and
 changes slowly. Nothing strobes.
