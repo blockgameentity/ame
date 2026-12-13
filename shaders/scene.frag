@@ -198,8 +198,8 @@ vec2 warp(vec2 desk, vec2 focus) {
     // The moon stays round: the flow goes around its disc.
     float dm = length(desk - focus) / (F.moon.w / F.pano.x);
     d *= smoothstep(1.25, 3.0, dm);
-    float amp = (0.3 + 1.3 * I) * (1.0 - calm());
-    float br = sin(F.slow.x) * (0.0011 + 0.0045 * I) * (1.0 - calm());
+    float amp = (0.45 + 2.0 * I) * (1.0 - calm());
+    float br = sin(F.slow.x) * (0.0018 + 0.007 * I) * (1.0 - calm());
     return desk + d * amp + (desk - focus) * br;
 }
 
@@ -318,7 +318,8 @@ vec3 turnSky(vec3 d) {
     return d * c + cross(a, d) * s + a * dot(a, d) * (1.0 - c);
 }
 
-vec3 sky(vec3 rd, vec2 P, float opx) {
+// `rdStars`: the view before the warp, so the stars hold still.
+vec3 sky(vec3 rd, vec3 rdStars, vec2 P, float opx) {
     float v = P.y;
     vec3 L = F.moon.xyz;
     float a = acos(clamp(dot(rd, L), -1.0, 1.0));
@@ -328,7 +329,7 @@ vec3 sky(vec3 rd, vec2 P, float opx) {
 
     // The sky turns: stars and Milky Way rotate about a pole low in the
     // north-west, one turn in about two hours (trails make them streak).
-    vec3 rs = turnSky(rd);
+    vec3 rs = turnSky(rdStars);
     vec2 Ps = panoOfDir(rs);
     // Milky Way: a faint glow, fine grain and dark lanes, and many more small stars.
     float band = exp(-pow(dot(rs, milkyNormal()) / 0.08, 2.0));
@@ -378,9 +379,6 @@ vec3 water(vec3 rd, float t, vec3 n, float var, float lit, vec3 refl) {
     float haze = 1.0 - exp(-t / 1400.0);
     return mix(c, horizonColor(rd), haze * 0.85);
 }
-
-// Roses mirrored in the water (defined with the roses below).
-vec4 roseReflection(vec3 p, vec3 r, float tWave, float opx);
 
 // Does the ray `off` pixels above P pass over the crest at p (to water much
 // further away, or past the tiles)? It cannot meet water nearer than this
@@ -442,9 +440,6 @@ vec3 nearSea(vec3 ro, vec3 rd, float t, vec2 P, float opx) {
             refl += skyR / 3.0;
         }
     }
-    // Roses mirror off the big waves only: a smooth, swaying reflection.
-    vec4 rosy = roseReflection(p, reflect(rd, ng), t2, opx);
-    refl = mix(refl, rosy.rgb, rosy.a);
     vec3 c = water(rd, t, n, rp.var, lit, refl);
 
     // Ink along the crests, antialiased: if a ray 2.2 px higher passes over
@@ -478,7 +473,7 @@ vec3 farSea(vec3 ro, vec3 rd, float t, float opx) {
 // sea with a few rings, floats on the waves (bobbing, mirrored, hidden by
 // nearer crests) drifting toward the eye, and sinks. One may start every
 // slot; the pattern differs every 1024 s cycle.
-const float ROSE_SLOT = 25.6;   // 40 slots per cycle
+const float ROSE_SLOT = 10.24;  // 100 slots per cycle
 const float ROSE_LIFE = 110.0;
 const float ROSE_LAND = 23.0;
 
@@ -509,36 +504,54 @@ Rose rose(int j) {
     Rose s;
     s.on = false;
     float k = floor(T() / ROSE_SLOT) - float(j);
-    vec3 h = hash33(vec3(mod(k, 40.0), F.knobs.w + floor(k / 40.0), 41.0 + float(F.info.z)));
-    if (h.x > 0.7) return s;
+    float slot = mod(k, 100.0), cycle = F.knobs.w + floor(k / 100.0);
+    vec3 h = hash33(vec3(slot, cycle, 41.0 + float(F.info.z)));
+    if (h.x > 0.9) return s;
     vec3 h2 = hash33(h * 91.7 + 3.0);
     s.age = T() - (k * ROSE_SLOT + h.y * 8.0);
     if (s.age < 0.0 || s.age > ROSE_LIFE) return s;
     s.on = true;
 
-    // Lands well inside one monitor, never near a bezel: the middle 60% of
-    // its width, above its bottom 20%, and 16-60 units out (never right
-    // under the eye). Its star shines in the same monitor's sky, inset the
-    // same way, so the whole fall happens on one screen.
+    // Where it lands, spread evenly along the whole desk: consecutive roses
+    // step by the golden ratio through the monitors' usable widths laid end
+    // to end (so the wide monitor gets the most). A side that meets another
+    // monitor keeps 18% clear (the bezel is a blind spot), an outer side 6%.
+    // Depth: 16-55 units out (never right under the eye), down to just
+    // above the monitor's bottom edge.
     int n = max(int(F.info.w), 1);
-    vec4 o = F.outs[min(int(h2.y * float(n)), n - 1)];
+    float total = 0.0;
+    for (int i = 0; i < n; i++) {
+        float w = F.outs[i].z - F.outs[i].x;
+        total += w * (1.0 - (i > 0 ? 0.18 : 0.06) - (i < n - 1 ? 0.18 : 0.06));
+    }
+    float pick = fract((slot + 100.0 * cycle) * 0.6180339887 + 0.37 * float(F.info.z)) * total;
+    vec4 o = F.outs[0];
+    float x0 = 0.0, x1 = 1.0;
+    for (int i = 0; i < n; i++) {
+        vec4 oi = F.outs[i];
+        float w = oi.z - oi.x;
+        float a = oi.x + w * (i > 0 ? 0.18 : 0.06), b = oi.z - w * (i < n - 1 ? 0.18 : 0.06);
+        o = oi; x0 = a; x1 = b;
+        if (pick <= b - a) break;
+        pick -= b - a;
+    }
     vec2 sz = o.zw - o.xy;
     float hz = F.pano.z;
-    float yNear = min(o.w - 0.2 * sz.y, hz + F.pano.w / 16.0 / F.pano.x);
-    float yFar = min(max(hz + F.pano.w / 60.0 / F.pano.x, o.y + 0.2 * sz.y), yNear);
-    vec2 land = vec2(mix(o.x + 0.2 * sz.x, o.z - 0.2 * sz.x, h.z), mix(yFar, yNear, h2.x));
+    float yNear = min(o.w - 0.04 * sz.y, hz + F.pano.w / 16.0 / F.pano.x);
+    float yFar = min(hz + F.pano.w / 55.0 / F.pano.x, yNear);
+    vec2 land = vec2(x0 + clamp(pick, 0.0, x1 - x0), mix(yFar, yNear, h2.x));
     vec2 Pl = panoOf(land);
     float D = F.pano.w / max(-Pl.y, 1e-3);
     s.w0 = D * vec2(sin(Pl.x), cos(Pl.x));
     vec2 sky = vec2(
-        clamp(land.x + (h2.z - 0.5) * 0.3 * sz.x, o.x + 0.2 * sz.x, o.z - 0.2 * sz.x),
+        clamp(land.x + (h2.z - 0.5) * 0.3 * sz.x, x0, x1),
         mix(o.y + 0.15 * sz.y, min(hz - 0.1 * sz.y, o.w - 0.25 * sz.y), h.y));
     // Not on the moon: step aside, still inside the band.
     vec2 md = deskOfPano(panoOfDir(F.moon.xyz));
     float mr = F.moon.w / F.pano.x;
     if (length(sky - md) < 2.5 * mr) {
         float side = sky.x < md.x ? -1.0 : 1.0;
-        sky.x = clamp(md.x + side * 2.5 * mr, o.x + 0.2 * sz.x, o.z - 0.2 * sz.x);
+        sky.x = clamp(md.x + side * 2.5 * mr, x0, x1);
         if (length(sky - md) < 2.5 * mr) sky.y = max(o.y + 0.1 * sz.y, md.y - 2.5 * mr);
     }
     s.sky = panoOf(sky);
@@ -579,9 +592,10 @@ Rose rose(int j) {
     return s;
 }
 
-// The roses' state, worked out once per pixel at the top of main.
-const int ROSES = 6;
-Rose gRoses[ROSES];
+// Roses alive at once at most: ROSE_LIFE / ROSE_SLOT, rounded up, plus the
+// start jitter. (Each is worked out where it is used: the same for every
+// pixel, so it costs little; an array of them would spill to memory.)
+const int ROSES = 12;
 
 // The rose as an object: petals are discs in their own planes round a cup
 // (outer ones splayed, inner ones upright), a closed heart, and while it is
@@ -730,40 +744,25 @@ vec3 roseLight(vec2 at) {
     return normalize(vec3(sin(dy), 0.3 + (m.y - at.y), -cos(dy)));
 }
 
-// The roses seen in the water at p along the reflected ray r: each rose
-// afloat is taken as the vertical plane through it facing the eye, and the
-// point the ray meets there is looked up on the rose seen from below. The
-// waves bend r, so the reflection ripples by itself. `tWave`: where r met
-// another wave (or -1).
-vec4 roseReflection(vec3 p, vec3 r, float tWave, float opx) {
-    vec4 acc = vec4(0);
-    for (int j = 0; j < ROSES; j++) {
-        Rose s = gRoses[j];
-        if (!s.on || s.landed <= 0.0) continue;
-        vec3 nb = normalize(vec3(s.W.x, 0.0, s.W.z));
-        float dn = dot(r, nb);
-        if (dn <= 1e-4) continue;
-        float tb = dot(s.W - p, nb) / dn;
-        if (tb <= 0.0 || (tWave > 0.0 && tWave < tb)) continue;
-        vec3 hb = p + r * tb - s.W;
-        vec3 rgt = normalize(vec3(nb.z, 0.0, -nb.x));
-        vec2 q = vec2(dot(hb, rgt), hb.y) / ROSE_SCALE;
-        float zv;
-        vec4 c = rose3D(q, s.Rm, s.open, 2.0 * opx / s.size, 0.0, roseLight(s.at), zv);
-        float a = c.a * 0.55 * s.landed * s.alpha;
-        acc.rgb = mix(acc.rgb, c.rgb * 0.7, a);
-        acc.a = max(acc.a, a);
-    }
-    return acc;
-}
-
 // `deskRaw`: this pixel before the warp. The warp moves each rose as a
 // whole (by its displacement at the rose) instead of shearing it.
 vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, float depth, bool onSea, vec3 hp) {
     vec3 ro = vec3(0.0, F.pano.w, 0.0);
     for (int j = 0; j < ROSES; j++) {
-        Rose s = gRoses[j];
+        Rose s = rose(j);
         if (!s.on) continue;
+        // Most pixels are nowhere near this rose (with its sparkles and
+        // reflection), its star or its rings: skip them early. `slack`
+        // covers the warp.
+        {
+            vec2 Pr = panoOf(deskRaw);
+            float slack = 10.0 * F.pano.x + 2.0 * opx;
+            vec2 dr = abs(Pr - s.at);
+            bool body = s.open > 0.0 && max(dr.x, dr.y) < 3.6 * s.size + slack;
+            bool star = s.age < 6.5 && length(Pr - s.sky) < 60.0 * opx + slack;
+            bool rings = onSea && s.landed > 0.0 && length(hp.xz - s.W.xz) < 2.2;
+            if (!(body || star || rings)) continue;
+        }
         vec2 cd = deskOfPano(s.at);
         vec2 P = raw ? panoOf(deskRaw) : panoOf(deskRaw + warp(cd, moonDesk) - cd);
 
@@ -799,14 +798,38 @@ vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, fl
 
         if (s.open <= 0.0) continue;
         vec2 q = (P - s.at) / s.size;
+
+        // Its reflection: the rose seen from below, mirrored about the
+        // waterline and pulled sideways in slow bands by the swell. Smooth
+        // in space and time, so it never shimmers.
+        if (onSea && s.landed > 0.0 && q.y < 0.0 && q.y > -3.0) {
+            float dn = -q.y;
+            vec2 qm = vec2(q.x + 0.09 * dn * sin(dn * 7.0 - T() * 1.7 + float(j)), dn * 1.08);
+            float zm;
+            vec4 m = rose3D(qm, s.Rm, s.open, opx / s.size, 0.0, roseLight(s.at), zm);
+            float band = 0.65 + 0.35 * sin(dn * 16.0 - T() * 1.3 + float(j) * 2.0);
+            float a = m.a * band * 0.5 * exp(-dn * 0.9) * s.landed * s.alpha;
+            // Hidden by a crest in front of the rose, like the rose.
+            a *= smoothstep(-0.6, -0.3, depth - s.dist);
+            c = mix(c, m.rgb * 0.75, a);
+        }
         float zv;
         vec4 rh = rose3D(q, s.R, s.open, opx / s.size, 1.0 - s.landed, roseLight(s.at), zv);
         float a = rh.a * s.alpha;
-        // Afloat, the water in front hides what is under it or behind a
-        // passing crest (the ray tracer's depth against the petal's).
-        if (s.landed > 0.0) {
+        // Afloat: what is under the actual surface is hidden (in the world,
+        // over about a pixel, so the waterline is clean and steady), and so
+        // is what a crest well in front covers.
+        if (s.landed > 0.0 && a > 0.0) {
+            vec3 toEye = normalize(ro - s.W);
+            vec3 rgt = normalize(cross(vec3(0, 1, 0), toEye));
+            vec3 up = cross(toEye, rgt);
+            vec3 Wp = s.W + ROSE_SCALE * (rgt * q.x + up * q.y + toEye * zv);
+            float pw = s.dist * opx;
+            float under = seaH(Wp.xz) - Wp.y;
+            float keep = 1.0 - smoothstep(-pw, pw, under);
             float roseDepth = s.dist - zv * ROSE_SCALE;
-            a *= mix(1.0, smoothstep(-0.04, 0.04, depth - roseDepth), s.landed);
+            keep *= smoothstep(-0.6, -0.3, depth - roseDepth);
+            a *= mix(1.0, keep, s.landed);
         }
         c = mix(c, rh.rgb, a);
 
@@ -856,7 +879,6 @@ vec3 crestDashes(vec3 c, vec3 p, vec3 rd, float t, vec2 P) {
 
 // ------------------------------------------------------------------ main
 void main() {
-    for (int j = 0; j < ROSES; j++) gRoses[j] = rose(j);
     vec2 outPx = gl_FragCoord.xy * F.res.xy * F.sres.zw;
     vec2 desk = deskOf(outPx);
     vec3 L = F.moon.xyz;
@@ -881,7 +903,7 @@ void main() {
         c = farSea(ro, rd, tPlane, opx);
         depth = tPlane;
     } else {
-        c = sky(rd, P, opx);
+        c = sky(rd, raw ? rd : dirOf(panoOf(deskRaw)), P, opx);
         onSea = false;
     }
     // The horizon, one hairline across every monitor.
@@ -896,7 +918,7 @@ void main() {
         float r = length(desk - moonDesk) / (F.moon.w / F.pano.x);
         float rings = cos(TAU * 4.0 * log(max(r, 1e-3)) + TAU * 0.2 * T());
         float mask = smoothstep(1.15, 1.6, r) * (1.0 - smoothstep(3.5, 11.0, r));
-        c *= 1.0 + (0.015 + gate() * 0.16) * rings * mask;
+        c *= 1.0 + (0.02 + gate() * 0.22) * rings * mask;
     }
 
     if (F.info.y == 2u) c = vec3(min(depth, 1e4) / 300.0);

@@ -4,8 +4,8 @@ A live wallpaper for Wayland: a big moon over the night sea, drawn as anime
 line art, with the sea ray-traced on the GPU. Now and then a star blooms into
 a rose, falls, and floats on the waves. Over it all, the way someone with HPPD
 (hallucinogen persisting perception disorder) sees: visual snow, trails,
-echoing outlines, a surface that breathes, halos and a starburst
-on the moon, rings around it, slowly drifting hue.
+echoing outlines, a surface that breathes, halos and a faint
+starburst on the moon, rings around it, slowly drifting hue.
 
 Every monitor is a slice of one panorama, laid out on the desk in
 millimetres, so the horizon, the moon's road and a falling rose cross the

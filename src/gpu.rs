@@ -7,7 +7,7 @@
 //!              each frame) into an RGBA16F image whose mip chain is then
 //!              built with blits (the halo/bloom source)
 //!   trail      full-resolution feedback buffer: tracers
-//!   composite  halos, the moon's starburst and lens streak, trails, hue drift, visual snow, safety
+//!   composite  halos, the moon's faint starburst, trails, hue drift, visual snow, safety
 //!              limiter, dither, sRGB encode -> the swapchain or headless image
 use anyhow::{Context, Result, anyhow, bail};
 use ash::vk::{self, TaggedStructure};
