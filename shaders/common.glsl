@@ -13,7 +13,7 @@ layout(std140, set = 0, binding = 0) uniform FrameU {
     vec4 canvas;    // desk bounds (mm): min x, min y, max x, max y
     vec4 moon;      // direction, angular radius
     vec4 slow;      // breath phase, slow noise time, hue phase, episode E
-    vec4 knobs;     // calm, snow gain, form-constant gate, -
+    vec4 knobs;     // calm, snow gain, form-constant gate, cycle (floor(t / 1024))
     vec4 gaze;      // gaze uv now, gaze uv one frame ago
     vec4 pal[16];   // linear palette (config.rs palette_linear)
     vec4 hues[2];   // OKLCh hue (radians) of palette slots 8..15

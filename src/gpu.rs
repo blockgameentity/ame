@@ -2,9 +2,9 @@
 //!
 //! Each frame runs these fragment passes (full-screen triangles):
 //!   scene      the line-art scene and its HPPD distortions, drawn whole
-//!              every frame with hardware ray queries against the clouds
-//!              (rt.rs: a BLAS per cloud ring, a TLAS per target rebuilt
-//!              each frame as the rings turn) into an RGBA16F image whose mip chain is then
+//!              every frame with hardware ray queries against the sea
+//!              (rt.rs: a BLAS of sea tiles, a TLAS per target rebuilt
+//!              each frame) into an RGBA16F image whose mip chain is then
 //!              built with blits (the halo/bloom source)
 //!   trail      half-resolution feedback buffer: tracers and afterimages
 //!   composite  halos, the moon's starburst and lens streak, trails, hue drift, visual snow, safety
@@ -541,7 +541,7 @@ impl Gpu {
     }
 
     /// Waits for the target's previous frame, then records this one into
-    /// `t.cmd`: the TLAS for the rings at `angles` (scene::Clouds::angles),
+    /// `t.cmd`: the TLAS for the rings at `angles` (scene::Sea::angles),
     /// scene, mips, trail, and composite into `out` (whose layout goes
     /// from `out_old` to `out_final`). The caller submits.
     pub fn record(
@@ -581,7 +581,7 @@ impl Gpu {
                 prev: t.trails[1 - parity].view,
                 cur: t.trails[parity].view,
                 tlas: t.tlas.handle(),
-                puffs: self.world.as_ref().map(|w| (w.puffs.buffer, w.puffs.size)).context("no world uploaded")?,
+                prims: self.world.as_ref().map(|w| (w.prims.buffer, w.prims.size)).context("no world uploaded")?,
             };
             t.tlas.build(self, cmd, angles);
 
@@ -760,13 +760,13 @@ impl Gpu {
             }]
         };
         let (scene, prev, cur) = (img(b.scene), img(b.prev), img(b.cur));
-        let puffs = [vk::DescriptorBufferInfo { buffer: b.puffs.0, offset: 0, range: b.puffs.1 }];
+        let prims = [vk::DescriptorBufferInfo { buffer: b.prims.0, offset: 0, range: b.prims.1 }];
         let tlas = [b.tlas];
         let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlas);
         let w = |binding: u32| vk::WriteDescriptorSet::default().dst_binding(binding);
         let writes = [
             w(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
-            w(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&puffs),
+            w(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&prims),
             w(2).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
                 .descriptor_count(1)
                 .push(&mut as_write),
@@ -859,9 +859,9 @@ impl Gpu {
         Ok(())
     }
 
-    /// Uploads the clouds and builds one BLAS per ring (once, at startup).
-    pub fn upload_world(&mut self, clouds: &crate::scene::Clouds) -> Result<()> {
-        let world = crate::rt::World::build(self, clouds)?;
+    /// Uploads the sea tiles and builds the BLAS (once, at startup).
+    pub fn upload_world(&mut self, sea: &crate::scene::Sea) -> Result<()> {
+        let world = crate::rt::World::build(self, sea)?;
         self.world = Some(world);
         Ok(())
     }
@@ -896,7 +896,7 @@ struct Bindings {
     prev: vk::ImageView,
     cur: vk::ImageView,
     tlas: vk::AccelerationStructureKHR,
-    puffs: (vk::Buffer, u64),
+    prims: (vk::Buffer, u64),
 }
 
 pub fn range(base: u32, count: u32) -> vk::ImageSubresourceRange {

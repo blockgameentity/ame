@@ -53,7 +53,7 @@ use wayland_protocols::wp::{
 
 use crate::config::Config;
 use crate::gpu::{Gpu, Target};
-use crate::scene::{Clouds, OutputGeom, Pano, Slice};
+use crate::scene::{Sea, OutputGeom, Pano, Slice};
 use crate::{FrameInput, frame_uniform};
 
 struct Swap {
@@ -109,7 +109,7 @@ struct App {
     swapchain_fn: ash::khr::swapchain::Device,
     cfg: Config,
     pal: [[f32; 4]; 16],
-    clouds: Clouds,
+    sea: Sea,
     pano: Pano,
     views: Vec<View>,
     calm: f32,
@@ -164,9 +164,9 @@ pub fn run(cfg: Config) -> Result<()> {
     let surface_fn = ash::khr::surface::Instance::load(&gpu.entry, &gpu.instance);
     let wl_surface_fn = ash::khr::wayland_surface::Instance::load(&gpu.entry, &gpu.instance);
     let swapchain_fn = ash::khr::swapchain::Device::load(&gpu.instance, &gpu.device);
-    let clouds = Clouds::build(cfg.seed);
-    gpu.upload_world(&clouds)?;
-    eprintln!("ame: {} cloud puffs in {} rings", clouds.puffs.len(), clouds.rings.len());
+    let sea = Sea::build();
+    gpu.upload_world(&sea)?;
+    eprintln!("ame: {} sea tiles in the BVH", sea.tiles.len());
 
     let covered = Arc::new(Mutex::new(Coverage::default()));
     spawn_coverage_watch(covered.clone());
@@ -186,7 +186,7 @@ pub fn run(cfg: Config) -> Result<()> {
         swapchain_fn,
         cfg,
         pal,
-        clouds,
+        sea,
         pano: crate::scene::layout(&[]).0,
         views: Vec::new(),
         calm: 0.0,
@@ -521,14 +521,14 @@ impl App {
             quality: self.quality(),
         };
         let name = v.name.clone();
-        let (cfg, pal, clouds) = (&self.cfg, &self.pal, &self.clouds);
+        let (cfg, pal, sea) = (&self.cfg, &self.pal, &self.sea);
         let mut rgba = Vec::new();
         self.gpu.render_headless(
             extent,
             1.0,
             |f| {
                 let t = input.t + f as f64 / 24.0;
-                (frame_uniform(cfg, pal, &FrameInput { frame: f, t, ..input }), clouds.angles(t))
+                (frame_uniform(cfg, pal, &FrameInput { frame: f, t, ..input }), sea.angles(t))
             },
             4,
             |f| f == 3,
@@ -594,7 +594,7 @@ impl App {
             quality: self.quality(),
         };
         let uniform = frame_uniform(&self.cfg, &self.pal, &input);
-        let angles = self.clouds.angles(t);
+        let angles = self.sea.angles(t);
         let (image, view, format, extent, done) = (
             swap.images[idx as usize],
             swap.views[idx as usize],

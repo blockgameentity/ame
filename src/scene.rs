@@ -1,12 +1,13 @@
-//! The world: a night sea under a big moon, with a bank of cumulus floating
-//! over the water toward the horizon. One panorama spans every monitor
-//! (`layout`).
+//! The world: a night sea under a big moon. One panorama spans every
+//! monitor (`layout`).
 //!
-//! Clouds are spheres ("puffs") in cauliflower clumps. They live in rings
-//! around the eye; each ring is one bottom-level acceleration structure and
-//! one instance that turns slowly about the vertical axis, nearer rings
-//! faster. Seen from the centre that is the clouds drifting rightward with
-//! parallax, with no seam and no repeat for half an hour or more.
+//! The near sea is real geometry for the ray tracer: a ring of tiles around
+//! the eye, each an AABB in a bottom-level acceleration structure that bounds
+//! its patch of water at full wave height. The waves themselves are an
+//! analytic heightfield in the shader (shaders/scene.frag, `seaH`): on each
+//! candidate tile a ray marches the heightfield, so the geometry moves every
+//! frame while the BVH never changes. Past the tiles the sea is a plane with
+//! filtered wave normals.
 
 /// The moon: azimuth right of the main monitor's centre, elevation, angular
 /// radius (anime-sized: about ten times the real one). Degrees.
@@ -15,191 +16,86 @@ pub const MOON: [f32; 3] = [12.0, 10.0, 2.6];
 pub const MAIN_HFOV: f32 = 72.0;
 /// The horizon sits this far down the main monitor.
 pub const HORIZON: f32 = 0.6;
-/// Height of the eye above the sea (world units).
+/// Height of the eye above the mean sea level (world units).
 pub const EYE_HEIGHT: f32 = 3.0;
+/// Largest |height| the shader's wave sum can reach (sum of the geometric
+/// waves' amplitudes, shaders/scene.frag `GEO`), with a margin.
+pub const WAVE_BOUND: f32 = 1.0;
+/// Tiles reach this far; the geometric waves have faded out by then.
+pub const SEA_RADIUS: f32 = 700.0;
 
+/// One tile of sea: its box (xyz + pad, twice), as the shader reads it.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct Puff {
-    /// centre xyz (ring space), radius
-    pub c: [f32; 4],
+pub struct Tile {
+    pub lo: [f32; 4],
+    pub hi: [f32; 4],
 }
 
+/// A group of tiles that the TLAS places as one instance. The sea does not
+/// move as a whole, so there is one group, still; the machinery rotates
+/// groups about +y (`omega`) for anything that drifts round the eye.
 pub struct Ring {
-    /// first puff and count in `Clouds::puffs`
     pub base: u32,
     pub count: u32,
-    /// rad/s about +y; positive drifts to the right
+    /// rad/s about +y
     pub omega: f32,
 }
 
-pub struct Clouds {
-    pub puffs: Vec<Puff>,
+pub struct Sea {
+    pub tiles: Vec<Tile>,
     pub rings: Vec<Ring>,
 }
 
-/// One ring of cloud over the sea.
-struct RingSpec {
-    /// inner, outer radius
-    r: (f32, f32),
-    /// clump base radius (each clump varies 0.7-1.3x)
-    size: f32,
-    /// height of the clump centres above the sea
-    alt: f32,
-    /// fraction of the ring covered (1 = packed)
-    cover: f32,
-    /// towering cumulus, evenly spread round the ring
-    towers: u32,
-    /// generations of cauliflower puffs (sub-pixel detail far out is left out)
-    depth: u32,
-}
-
-/// A few loose clouds nearer, a broken bank in the middle distance, a packed
-/// low bank on the horizon that the sea mirrors.
-const RINGS: [RingSpec; 5] = [
-    RingSpec { r: (70.0, 140.0), size: 3.2, alt: 9.0, cover: 0.05, towers: 0, depth: 2 },
-    RingSpec { r: (140.0, 260.0), size: 5.0, alt: 11.0, cover: 0.12, towers: 0, depth: 2 },
-    RingSpec { r: (260.0, 480.0), size: 7.5, alt: 12.0, cover: 0.3, towers: 2, depth: 2 },
-    RingSpec { r: (480.0, 850.0), size: 10.0, alt: 9.0, cover: 0.55, towers: 0, depth: 1 },
-    RingSpec { r: (850.0, 1500.0), size: 15.0, alt: 6.0, cover: 0.8, towers: 0, depth: 1 },
-];
-
-pub struct Rng(u64);
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Rng(seed ^ 0x9e37_79b9_7f4a_7c15)
-    }
-    pub fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    pub fn f(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / (1u64 << 24) as f32
-    }
-    pub fn range(&mut self, a: f32, b: f32) -> f32 {
-        a + (b - a) * self.f()
-    }
-}
-
-impl Clouds {
-    pub fn build(seed: u64) -> Clouds {
-        let mut rng = Rng::new(seed);
-        let mut puffs = Vec::new();
-        let mut rings = Vec::new();
-        for spec in &RINGS {
-            let (r0, r1) = spec.r;
-            let base = puffs.len() as u32;
-            let mid = 0.5 * (r0 + r1);
-            let spacing = 2.3 * spec.size;
-            let area = std::f32::consts::PI * (r1 * r1 - r0 * r0);
-            let n = (spec.cover * area / (spacing * spacing)) as usize;
-            for _ in 0..n {
-                let phi = rng.range(0.0, std::f32::consts::TAU);
-                // Uniform over the annulus.
-                let rho = rng.range(r0 * r0, r1 * r1).sqrt();
-                let r = spec.size * rng.range(0.7, 1.3);
-                let alt = spec.alt * rng.range(0.7, 1.6);
-                clump(&mut rng, &mut puffs, phi, rho, alt, r, spec.depth);
+impl Sea {
+    /// Polar tiles: rings whose width grows with distance (each tile about as
+    /// deep as it is wide, a few pixels to a few hundred across on screen).
+    pub fn build() -> Sea {
+        let mut tiles = Vec::new();
+        let mut r0 = 0.0f32;
+        let mut r1 = 2.0f32;
+        while r0 < SEA_RADIUS {
+            let n = if r0 < 1.0 { 8 } else { ((std::f32::consts::TAU * r0 / (r1 - r0)).ceil() as usize).clamp(8, 96) };
+            for k in 0..n {
+                let a0 = k as f32 / n as f32 * std::f32::consts::TAU;
+                let a1 = (k + 1) as f32 / n as f32 * std::f32::consts::TAU;
+                // Bounding box of the annular sector: its corners plus any
+                // axis direction it spans.
+                let mut lo = [f32::MAX; 2];
+                let mut hi = [f32::MIN; 2];
+                let mut add = |x: f32, z: f32| {
+                    lo = [lo[0].min(x), lo[1].min(z)];
+                    hi = [hi[0].max(x), hi[1].max(z)];
+                };
+                for a in [a0, a1] {
+                    for r in [r0, r1] {
+                        add(r * a.sin(), r * a.cos());
+                    }
+                }
+                for q in 0..4 {
+                    let a = q as f32 * std::f32::consts::FRAC_PI_2;
+                    if (a0..=a1).contains(&a) || (a0..=a1).contains(&(a + std::f32::consts::TAU)) {
+                        add(r1 * a.sin(), r1 * a.cos());
+                    }
+                }
+                tiles.push(Tile {
+                    lo: [lo[0], -WAVE_BOUND, lo[1], 0.0],
+                    hi: [hi[0], WAVE_BOUND, hi[1], 0.0],
+                });
             }
-            for k in 0..spec.towers {
-                let towers = spec.towers;
-                let phi = (k as f32 + rng.range(-0.2, 0.2)) * std::f32::consts::TAU / towers as f32;
-                let rho = rng.range(r0 + 0.2 * (r1 - r0), r1 - 0.2 * (r1 - r0));
-                cumulonimbus(&mut rng, &mut puffs, phi, rho, spec.alt);
-            }
-            let count = puffs.len() as u32 - base;
-            // Angular drift: nearer rings faster (parallax); about 0.2 deg/s
-            // for the nearest, a few degrees a minute far out.
-            let omega = 0.0035 * (12.0 / mid).sqrt();
-            rings.push(Ring { base, count, omega });
+            r0 = r1;
+            r1 = (r1 * 1.12).max(r1 + 1.0);
         }
-        Clouds { puffs, rings }
+        let count = tiles.len() as u32;
+        Sea { tiles, rings: vec![Ring { base: 0, count, omega: 0.0 }] }
     }
 
-    /// Each ring's rotation (rad) at time t.
+    /// Each group's rotation (rad) at time t.
     pub fn angles(&self, t: f64) -> Vec<f32> {
         self.rings
             .iter()
-            .enumerate()
-            .map(|(k, r)| ((t * r.omega as f64 + k as f64 * 1.7) % std::f64::consts::TAU) as f32)
+            .map(|r| ((t * r.omega as f64) % std::f64::consts::TAU) as f32)
             .collect()
-    }
-}
-
-/// One cumulus: a wide base of three puffs with cauliflower children on top.
-fn clump(rng: &mut Rng, out: &mut Vec<Puff>, phi: f32, rho: f32, alt: f32, r: f32, depth: u32) {
-    let (s, c) = phi.sin_cos();
-    let centre = [rho * s, alt, rho * c];
-    // Along the ring, so clumps are wide as seen from the eye.
-    let tan = [c, 0.0, -s];
-    let mut tops = Vec::new();
-    for i in -1i32..=1 {
-        let rr = r * if i == 0 { 1.0 } else { rng.range(0.7, 0.85) };
-        let off = i as f32 * r * rng.range(0.8, 1.0);
-        let p = [
-            centre[0] + tan[0] * off + rng.range(-0.2, 0.2) * r,
-            centre[1] - (r - rr) * 0.5,
-            centre[2] + tan[2] * off + rng.range(-0.2, 0.2) * r,
-        ];
-        out.push(Puff { c: [p[0], p[1], p[2], rr] });
-        tops.push((p, rr));
-    }
-    for (p, rr) in tops {
-        children(rng, out, p, rr, depth);
-    }
-}
-
-/// A towering cumulus far out: a broad base, then floors of two or three
-/// puffs that climb, lean and narrow a little, under a cauliflower crown.
-/// Modest: a landmark on the horizon, not a wall.
-fn cumulonimbus(rng: &mut Rng, out: &mut Vec<Puff>, phi: f32, rho: f32, alt: f32) {
-    let (s, c) = phi.sin_cos();
-    let tan = [c, 0.0, -s];
-    let base = rng.range(7.0, 9.0);
-    let at = |off: f32, y: f32, depth: f32| [rho * s + tan[0] * off - s * depth, y, rho * c + tan[2] * off - c * depth];
-    let mut parts = Vec::new();
-    for i in -2i32..=2 {
-        parts.push((at(i as f32 * base * 0.75, alt, rng.range(-0.3, 0.3) * base), base * rng.range(0.75, 1.0)));
-    }
-    let floors = 3 + (rng.f() * 2.0) as usize;
-    let (mut y, mut r, mut x) = (alt, base * 0.9, 0.0);
-    let lean = rng.range(-0.2, 0.2);
-    for _ in 0..floors {
-        y += r * 0.75;
-        r *= rng.range(0.8, 0.9);
-        x += (lean + rng.range(-0.2, 0.2)) * r;
-        let n = 2 + (rng.f() * 2.0) as usize;
-        for j in 0..n {
-            let off = x + (j as f32 - (n - 1) as f32 * 0.5) * r * 0.7 + rng.range(-0.15, 0.15) * r;
-            parts.push((at(off, y + rng.range(-0.15, 0.15) * r, rng.range(-0.3, 0.3) * r), r * rng.range(0.75, 1.0)));
-        }
-    }
-    // Crown: a few swelling heads around the top.
-    for j in -1i32..=1 {
-        parts.push((at(x + j as f32 * r * 0.8, y + r * rng.range(0.4, 0.8), 0.0), r * rng.range(0.7, 0.9)));
-    }
-    for (p, rr) in parts {
-        out.push(Puff { c: [p[0], p[1], p[2], rr] });
-        children(rng, out, p, rr, 2);
-    }
-}
-
-fn children(rng: &mut Rng, out: &mut Vec<Puff>, p: [f32; 3], r: f32, depth: u32) {
-    if depth == 0 {
-        return;
-    }
-    let n = 2 + (rng.f() * 3.0) as usize;
-    for _ in 0..n {
-        let az = rng.range(0.0, std::f32::consts::TAU);
-        let el = rng.range(0.35, 1.25);
-        let d = [el.cos() * az.cos(), el.sin(), el.cos() * az.sin()];
-        let cr = r * rng.range(0.42, 0.6);
-        let q = [p[0] + d[0] * r * 0.72, p[1] + d[1] * r * 0.72, p[2] + d[2] * r * 0.72];
-        out.push(Puff { c: [q[0], q[1], q[2], cr] });
-        children(rng, out, q, cr, depth - 1);
     }
 }
 
@@ -236,7 +132,7 @@ pub struct Slice {
 }
 
 /// Desk geometry: outputs are laid out left to right in millimetres, so the
-/// horizon and the clouds line up across monitors of different density.
+/// horizon and the sea line up across monitors of different density.
 pub fn layout(outputs: &[OutputGeom]) -> (Pano, Vec<Slice>) {
     let density = |o: &OutputGeom| {
         let (w, h) = (o.size.0.max(1) as f32, o.size.1.max(1) as f32);
@@ -361,10 +257,18 @@ mod tests {
     }
 
     #[test]
-    fn clouds_fit_the_budget() {
-        let c = Clouds::build(1);
-        assert_eq!(c.rings.len(), RINGS.len());
-        assert!(c.puffs.len() > 20_000 && c.puffs.len() < 200_000, "{}", c.puffs.len());
-        assert!(c.puffs.iter().all(|p| p.c[3] > 0.0));
+    fn the_sea_is_tiled_without_gaps() {
+        let s = Sea::build();
+        assert!(s.tiles.len() > 1000 && s.tiles.len() < 10_000, "{}", s.tiles.len());
+        // Points on a spiral out to the radius each fall in some tile.
+        for i in 0..2000 {
+            let r = SEA_RADIUS * 0.999 * (i as f32 / 2000.0);
+            let a = i as f32 * 2.399;
+            let (x, z) = (r * a.sin(), r * a.cos());
+            assert!(
+                s.tiles.iter().any(|t| t.lo[0] <= x && x <= t.hi[0] && t.lo[2] <= z && z <= t.hi[2]),
+                "({x}, {z}) is in no tile"
+            );
+        }
     }
 }

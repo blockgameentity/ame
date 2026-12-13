@@ -1,17 +1,16 @@
-//! Hardware ray tracing for the clouds.
+//! Hardware ray tracing for the sea.
 //!
-//! Every puff is a procedural primitive: an AABB in a bottom-level
-//! acceleration structure, one BLAS per ring (scene.rs), built once on the
-//! GPU at startup. The shader's ray queries get AABB candidates and test the
-//! sphere themselves (shaders/scene.frag). Each render target owns a small
-//! top-level structure, one instance per ring, rebuilt at the start of every
-//! frame with the rings' current rotations: that is the whole animation of
-//! the clouds, a few dozen bytes per frame.
+//! Every sea tile is a procedural primitive: an AABB in a bottom-level
+//! acceleration structure, one BLAS per group (scene.rs), built once on the
+//! GPU at startup. The shader's ray queries get AABB candidates and march
+//! the wave heightfield inside them (shaders/scene.frag). Each render target
+//! owns a small top-level structure, one instance per group, rebuilt at the
+//! start of every frame with the groups' rotations.
 use anyhow::{Context, Result};
 use ash::vk;
 
 use crate::gpu::{Buffer, Gpu};
-use crate::scene::{Clouds, Puff};
+use crate::scene::{Sea, Tile};
 
 pub struct Accel {
     handle: vk::AccelerationStructureKHR,
@@ -19,9 +18,9 @@ pub struct Accel {
     address: u64,
 }
 
-/// The clouds on the GPU: puff spheres for the shader, and the ring BLASes.
+/// The sea on the GPU: tile boxes for the shader, and the BLASes.
 pub struct World {
-    pub puffs: Buffer,
+    pub prims: Buffer,
     blas: Vec<Accel>,
     bases: Vec<u32>,
 }
@@ -69,26 +68,24 @@ fn destroy_accel(gpu: &Gpu, a: &Accel) {
 }
 
 impl World {
-    pub fn build(gpu: &Gpu, clouds: &Clouds) -> Result<World> {
-        let n = clouds.puffs.len();
-        let puffs = gpu.host_buffer((n * size_of::<Puff>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    pub fn build(gpu: &Gpu, sea: &Sea) -> Result<World> {
+        let n = sea.tiles.len();
+        let prims = gpu.host_buffer((n * size_of::<Tile>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         let aabbs = gpu.host_buffer(
             (n * size_of::<vk::AabbPositionsKHR>()) as u64,
             vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
         )?;
         unsafe {
-            std::ptr::copy_nonoverlapping(clouds.puffs.as_ptr().cast::<u8>(), puffs.ptr, n * size_of::<Puff>());
+            std::ptr::copy_nonoverlapping(sea.tiles.as_ptr().cast::<u8>(), prims.ptr, n * size_of::<Tile>());
             let boxes = std::slice::from_raw_parts_mut(aabbs.ptr.cast::<vk::AabbPositionsKHR>(), n);
-            for (b, p) in boxes.iter_mut().zip(&clouds.puffs) {
-                let [x, y, z, r] = p.c;
-                *b = vk::AabbPositionsKHR { min_x: x - r, min_y: y - r, min_z: z - r, max_x: x + r, max_y: y + r, max_z: z + r };
+            for (b, t) in boxes.iter_mut().zip(&sea.tiles) {
+                *b = vk::AabbPositionsKHR { min_x: t.lo[0], min_y: t.lo[1], min_z: t.lo[2], max_x: t.hi[0], max_y: t.hi[1], max_z: t.hi[2] };
             }
         }
 
         let stride = size_of::<vk::AabbPositionsKHR>() as u64;
-        let geometries: Vec<_> = clouds
-            .rings
+        let geometries: Vec<_> = sea.rings
             .iter()
             .map(|ring| {
                 [vk::AccelerationStructureGeometryKHR::default()
@@ -106,7 +103,7 @@ impl World {
         let mut blas = Vec::new();
         let mut scratches = Vec::new();
         let mut infos = Vec::new();
-        for (ring, geom) in clouds.rings.iter().zip(&geometries) {
+        for (ring, geom) in sea.rings.iter().zip(&geometries) {
             let info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
                 .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
                 .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
@@ -130,8 +127,7 @@ impl World {
             blas.push(a);
             scratches.push(s);
         }
-        let ranges: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> = clouds
-            .rings
+        let ranges: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> = sea.rings
             .iter()
             .map(|r| [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(r.count)])
             .collect();
@@ -143,7 +139,7 @@ impl World {
             gpu.destroy_buffer(&s.buffer);
         }
         gpu.destroy_buffer(&aabbs);
-        Ok(World { puffs, blas, bases: clouds.rings.iter().map(|r| r.base).collect() })
+        Ok(World { prims, blas, bases: sea.rings.iter().map(|r| r.base).collect() })
     }
 
     pub fn rings(&self) -> usize {
@@ -155,7 +151,7 @@ impl World {
         for a in &self.blas {
             destroy_accel(gpu, a);
         }
-        gpu.destroy_buffer(&self.puffs);
+        gpu.destroy_buffer(&self.prims);
     }
 }
 

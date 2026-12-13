@@ -1,7 +1,7 @@
-//! ame: live wallpaper. A moon over a sea of clouds, drawn as anime line art
-//! over hardware ray-traced light, one panorama across every monitor, seen
+//! ame: live wallpaper. A moon over the night sea, drawn as anime line art
+//! over hardware ray-traced waves, one panorama across every monitor, seen
 //! the way someone with HPPD sees: visual snow, breathing surfaces, trails,
-//! halos, echoing outlines, drifting hue. See docs/ame.md.
+//! halos, echoing outlines, drifting hue. See README.md.
 //!
 //!   ame [daemon]                     draw the wallpaper on every output
 //!   ame render [options]             render frames offscreen to PNG
@@ -38,7 +38,7 @@ pub struct FrameInput {
     /// None = follow the schedule.
     pub intensity: Option<f32>,
     pub debug: u32,
-    /// 0 flat, 1 moon shadows, 2 shadows + occlusion
+    /// 0 flat, 1 + crest shadows from the moon, 2 + wave-to-wave reflections
     pub quality: u32,
 }
 
@@ -63,7 +63,8 @@ pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> Fram
             f.calm,
             0.75 + 0.25 * i,
             smooth(0.35, 0.85, i),
-            0.0,
+            // Which 1024 s cycle time.x is in: seeds what repeats per cycle.
+            (f.t / 1024.0).floor() as f32,
         ],
         gaze: {
             // Gaze in this output's uv: now and one frame ago.
@@ -114,8 +115,8 @@ fn usage() -> ! {
   ame [daemon] [--config FILE]
   ame render [--output NAME | --size WxH] [--t SECONDS] [--frames N]
              [--fps F] [--warmup SECONDS] [--intensity 0..1] [--calm] [--scale S]
-             [--debug N] [--every] [--out FILE.png] [--config FILE]
-  ame ctl ping|status|calm [on|off|toggle]|pause|resume|reload"
+             [--debug N] [--quality 0..2] [--every] [--out FILE.png] [--config FILE]
+  ame ctl ping|status|calm [on|off|toggle]|pause|resume|reload|quit"
     );
     std::process::exit(2)
 }
@@ -190,9 +191,9 @@ fn render(cfg: Config, args: &[String]) -> Result<()> {
     };
     let pal = cfg.palette_linear()?;
     let mut gpu = gpu::Gpu::new(&cfg.gpu, &[], None)?;
-    let clouds = scene::Clouds::build(cfg.seed);
-    eprintln!("ame: {} {} {w}x{h}, {} puffs", gpu.adapter, output.as_deref().unwrap_or("screen"), clouds.puffs.len());
-    gpu.upload_world(&clouds)?;
+    let sea = scene::Sea::build();
+    eprintln!("ame: {} {} {w}x{h}, {} sea tiles", gpu.adapter, output.as_deref().unwrap_or("screen"), sea.tiles.len());
+    gpu.upload_world(&sea)?;
     // Warm up the trail buffers before the frames that are written.
     let warm = (warmup * fps).round() as u64;
     let total = warm + frames;
@@ -222,7 +223,7 @@ fn render(cfg: Config, args: &[String]) -> Result<()> {
                 intensity,
                 debug,
                 quality,
-            }), clouds.angles(t))
+            }), sea.angles(t))
         },
         total,
         |i| i >= warm && (every || i + 1 == total),

@@ -1,4 +1,4 @@
-# ame: the moon-over-clouds HPPD live wallpaper (docs/ame.md). Rust + Vulkan
+# ame: the moon-over-the-sea HPPD live wallpaper (README.md). Rust + Vulkan
 # 1.4 with hardware ray queries (ash from git: crates.io's ash stops at 1.3), GLSL compiled to SPIR-V
 # here by glslang and checked by spirv-val; the binary embeds the SPIR-V.
 {
@@ -49,7 +49,7 @@ let
       ${ame}/bin/ame render --size 216x384 --t 1000 --warmup 0.2 --out $out/portrait.png
     '';
     meta = {
-      description = "Live wallpaper: a moon over a sea of clouds in anime line art, seen with HPPD";
+      description = "Live wallpaper: a moon over a ray-traced night sea in anime line art, seen with HPPD";
       mainProgram = "ame";
     };
   };
