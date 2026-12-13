@@ -1,0 +1,111 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// The eye: halos, a starburst and lens streak on the moon, trails, hue that drifts through
+// the palette, visual snow. Then the safety limiter, dither and sRGB encode.
+#include "common.glsl"
+
+layout(location = 0) in vec2 vuv;
+layout(location = 0) out vec4 outColor;
+
+// Safety limits (docs/ame.md): linear relative luminance.
+const float MAX_PIXEL_Y = 0.55;
+const float KNEE_Y = 0.44;
+
+float anchorHue(int k) { return F.hues[k / 4][k % 4]; }
+
+float mixAngle(float a, float b, float t) {
+    float d = mod(b - a + PI, TAU) - PI;
+    return a + d * t;
+}
+
+vec3 encode(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+
+void main() {
+    vec2 uv = vuv;
+    float Iv = I();
+    float calm = F.knobs.x;
+    bool raw = F.info.z == 1u;
+    vec2 desk = deskOf(uv * F.res.xy);
+    vec3 c = textureLod(sceneTex, uv, 0.0).rgb;
+
+    // Halos: the mip chain is a cheap wide blur of everything bright.
+    vec3 bloom = vec3(0);
+    const float bw[5] = float[](0.30, 0.25, 0.20, 0.15, 0.10);
+    for (int i = 0; i < 5; i++) {
+        vec3 m = textureLod(sceneTex, uv, float(i + 2)).rgb;
+        bloom += max(m - 0.05, 0.0) * bw[i];
+    }
+    c += bloom * (0.5 + 0.4 * Iv);
+
+    if (!raw) {
+        // Trails: only what lingers beyond the present frame.
+        vec3 tr = texture(trailTex, uv).rgb;
+        vec3 nowb = max(textureLod(sceneTex, uv, 1.0).rgb - 0.06, 0.0);
+        c += max(tr - nowb, 0.0) * (0.45 + 0.55 * Iv) * (1.0 - calm);
+
+        // The moon: six thin rays and a horizontal lens streak that runs
+        // across every monitor (desk mm, so it is one line on the desk).
+        vec2 md = deskOfPano(panoOfDir(F.moon.xyz));
+        float rmm = F.moon.w / F.pano.x;
+        vec2 d = (desk - md) / rmm;
+        float r = length(d);
+        float g = (0.4 + 0.6 * Iv) * (1.0 - calm);
+        if (r > 1.0) {
+            float th = atan(d.y, d.x) + T() * 0.004;
+            float rays = pow(abs(cos(3.0 * th)), 90.0) * exp(-(r - 1.0) / 2.2);
+            c += pal(ACCENT) * rays * 0.09 * g;
+        }
+        float streak = exp(-abs(d.y) * rmm / 0.5) * exp(-abs(d.x) / 18.0);
+        c += pal(ACCENT) * streak * 0.06 * g;
+    }
+
+    vec3 lab = toOklab(max(c, vec3(0)));
+    if (!raw) {
+        // Hue drift: mid-tones lean toward one palette accent after another.
+        float ph = mod(F.slow.z, 8.0) + 0.35 * snoise(vec3(desk / 400.0, F.slow.y * 0.3));
+        ph = mod(ph + 8.0, 8.0);
+        int k0 = int(floor(ph)) % 8, k1 = (k0 + 1) % 8;
+        float h = mixAngle(anchorHue(k0), anchorHue(k1), smoothstep(0.0, 1.0, fract(ph)));
+        float L = lab.x;
+        float w = mix(0.35, 1.0, smoothstep(0.17, 0.30, L)) * (1.0 - smoothstep(0.55, 0.8, L));
+        float ct = (0.01 + 0.03 * Iv) * w * (1.0 - calm);
+        lab.yz += ct * vec2(cos(h), sin(h));
+
+        // Visual snow: per-frame grain, stronger in the dark, in wandering
+        // clusters; some grains coloured, a rare bright spark.
+        uvec2 fc = uvec2(gl_FragCoord.xy);
+        uint fr = uint(F.time.z);
+        vec3 r1 = hashu(uvec3(fc, fr));
+        vec3 r2 = hashu(uvec3(fc / 2u, fr * 7u + 3u));
+        float n = mix(r1.x + r1.y - 1.0, r2.x + r2.y - 1.0, step(r1.z, 0.3));
+        float cluster = 0.8 + 0.4 * snoise(vec3(desk / 40.0, T() * 0.25));
+        float sigma = mix(0.028, 0.010, smoothstep(0.15, 0.6, L)) * F.knobs.y * cluster * (1.0 - 0.7 * calm);
+        lab.x += n * sigma * 2.45;
+        if (r2.z < 0.06) {
+            float hh = anchorHue(int(r1.z * 8.0) % 8);
+            lab.yz += 0.035 * abs(n) * 2.0 * vec2(cos(hh), sin(hh)) * (1.0 - calm);
+        }
+        if (r1.z > 0.9999) lab.x += 0.05 * (1.0 - calm);
+    }
+    c = max(fromOklab(lab), vec3(0));
+
+    // Gentle vignette over the whole desk, not per monitor.
+    vec2 cc = 0.5 * (F.canvas.xy + F.canvas.zw), hs = 0.5 * (F.canvas.zw - F.canvas.xy);
+    vec2 v = (desk - cc) / max(hs, vec2(1.0)) * vec2(1.0, 0.7);
+    c *= 1.0 - 0.2 * smoothstep(0.6, 1.5, length(v));
+
+    // Safety limiter: soft knee to MAX_PIXEL_Y, then into gamut.
+    float y = lum(c);
+    if (y > KNEE_Y) {
+        float yn = KNEE_Y + (MAX_PIXEL_Y - KNEE_Y) * (1.0 - exp(-(y - KNEE_Y) / (MAX_PIXEL_Y - KNEE_Y)));
+        c *= yn / y;
+    }
+    c /= max(1.0, max(c.r, max(c.g, c.b)));
+
+    vec3 s = encode(c);
+    vec3 dh = hashu(uvec3(uvec2(gl_FragCoord.xy), uint(F.time.z) + 911u));
+    s += (dh.x + dh.y - 1.0) / 255.0;
+    outColor = vec4(clamp(s, 0.0, 1.0), 1.0);
+}
