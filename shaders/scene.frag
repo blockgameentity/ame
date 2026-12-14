@@ -524,7 +524,9 @@ Rose rose(int j) {
         float w = F.outs[i].z - F.outs[i].x;
         total += w * (1.0 - (i > 0 ? 0.18 : 0.06) - (i < n - 1 ? 0.18 : 0.06));
     }
-    float pick = fract((slot + 100.0 * cycle) * 0.6180339887 + 0.37 * float(F.info.z)) * total;
+    // (Each cycle starts the sequence at a hashed offset: the cycle number
+    // itself is far too big to multiply in 32-bit floats on a real clock.)
+    float pick = fract(slot * 0.6180339887 + hash33(vec3(cycle, 7.0, float(F.info.z))).x) * total;
     vec4 o = F.outs[0];
     float x0 = 0.0, x1 = 1.0;
     for (int i = 0; i < n; i++) {

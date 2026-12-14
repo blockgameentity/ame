@@ -286,6 +286,13 @@ impl App {
             })
             .collect();
         let (pano, slices) = crate::scene::layout(&geoms);
+        for (g, o) in geoms.iter().zip(&slices) {
+            eprintln!(
+                "ame: {} at {:?} {:?} px, {:?} mm -> desk origin {:?} mm",
+                g.name, g.pos, g.size, g.mm, o.origin_mm
+            );
+        }
+        eprintln!("ame: {} output rects for the roses: {:?}", pano.n_outs, &pano.outs[..pano.n_outs as usize]);
         self.pano = pano;
         for (v, s) in self.views.iter_mut().zip(slices) {
             v.slice = s;
