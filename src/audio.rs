@@ -1,5 +1,6 @@
 //! Music: what the default output is playing, captured from its monitor
-//! through PipeWire (`pw-record`, 16 kHz mono f32 on stdout), reduced to
+//! through PipeWire (`pw-record`, 16 kHz mono f32 on stdout as a Sun AU
+//! stream: a header, then big-endian samples), reduced to
 //! three band levels and a beat pulse for the shader.
 //!
 //! Levels are relative to the music's own recent loudness (one slowly
@@ -44,9 +45,23 @@ pub fn spawn() -> Levels {
                     let mut stdout = child.stdout.take().unwrap();
                     let mut a = Analyser::default();
                     let mut buf = vec![0u8; BLOCK * 4];
+                    // AU: ".snd", data offset, size, encoding (6 = f32), rate,
+                    // channels, all big-endian; samples big-endian too.
+                    let mut head = [0u8; 8];
+                    let big = stdout.read_exact(&mut head).is_ok() && &head[..4] == b".snd";
+                    if big {
+                        let offset = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+                        let mut skip = vec![0u8; offset.saturating_sub(8)];
+                        let _ = stdout.read_exact(&mut skip);
+                    }
                     while stdout.read_exact(&mut buf).is_ok() {
-                        let samples: Vec<f32> =
-                            buf.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                        let samples: Vec<f32> = buf
+                            .chunks_exact(4)
+                            .map(|b| {
+                                let b = [b[0], b[1], b[2], b[3]];
+                                if big { f32::from_be_bytes(b) } else { f32::from_le_bytes(b) }
+                            })
+                            .collect();
                         let l = a.block(&samples);
                         if let Ok(mut o) = out.lock() {
                             *o = l;
@@ -91,6 +106,7 @@ impl Analyser {
         let (kb, km) = (pole(150.0), pole(2000.0));
         let mut e = [0.0f32; 3];
         for &s in x {
+            let s = if s.is_finite() { s.clamp(-4.0, 4.0) } else { 0.0 };
             self.lp_bass += kb * (s - self.lp_bass);
             self.lp_mid += km * (s - self.lp_mid);
             let bands = [self.lp_bass, self.lp_mid - self.lp_bass, s - self.lp_mid];
@@ -121,6 +137,10 @@ impl Analyser {
         let onset = if total > FLOOR && rms[0] > 0.3 * self.peak && rms[0] > 1.5 * self.bass_avg { 1.0 } else { 0.0 };
         self.beat = (self.beat * (-dt / 0.3).exp()).max(onset);
         out[3] = self.beat;
+        if !out.iter().all(|v| v.is_finite()) {
+            *self = Analyser::default();
+            return [0.0; 4];
+        }
         out
     }
 }
