@@ -92,7 +92,21 @@ impl Gpu {
     /// `want` filters adapters by name substring (case-insensitive), "discrete",
     /// "integrated" or "auto"; `extensions` are instance extensions (surface);
     /// `rt`: ray-trace the waves (falls back to the plain march when no GPU can).
+    /// A CPU device (llvmpipe) is used only when asked for by name or with
+    /// "cpu": drawn on the CPU this costs seconds a frame, so no GPU is an
+    /// error rather than a silent fallback.
     pub fn new(want: &str, extensions: &[&CStr], drm: Option<(i64, i64)>, mut rt: bool) -> Result<Self> {
+        let mismatch = nvidia_mismatch();
+        if let Some(NvidiaMismatch { kernel, icd: Some(icd) }) = &mismatch {
+            eprintln!(
+                "ame: the NVIDIA driver in /run/opengl-driver is not {kernel} (the kernel's, until a reboot): adding {}",
+                icd.display()
+            );
+            // SAFETY: called at startup, before any thread is spawned.
+            unsafe { std::env::set_var("VK_ADD_DRIVER_FILES", icd) };
+        }
+        let wants_named = !matches!(want, "auto" | "" | "discrete" | "integrated");
+        let mut saw_cpu = false;
         let entry = unsafe { ash::Entry::load() }.context("loading libvulkan")?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"ame")
@@ -121,6 +135,12 @@ impl Gpu {
                 .device_name_as_c_str()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            if props.device_type == vk::PhysicalDeviceType::CPU
+                && !(want == "cpu" || wants_named && name.to_lowercase().contains(&want.to_lowercase()))
+            {
+                saw_cpu = true;
+                continue;
+            }
             let dev_exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
             let has = |n: &CStr| dev_exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
             if rt && !RT_EXTENSIONS.iter().all(|n| has(n)) {
@@ -142,6 +162,7 @@ impl Gpu {
                 "auto" | "" => {}
                 "discrete" if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU => score += 100,
                 "integrated" if props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU => score += 100,
+                "cpu" if props.device_type == vk::PhysicalDeviceType::CPU => score += 100,
                 w if name.to_lowercase().contains(&w.to_lowercase()) => score += 100,
                 _ => {}
             }
@@ -173,7 +194,21 @@ impl Gpu {
             rt = false;
             continue;
         }
-        bail!("no Vulkan 1.4 GPU");
+        let mut msg = String::from("no Vulkan 1.4 GPU");
+        if let Some(m) = &mismatch {
+            msg += &format!(
+                "; the kernel has NVIDIA {} loaded but /run/opengl-driver holds another version \
+                 (rebuilt since boot?), which sees no GPU: reboot",
+                m.kernel
+            );
+            if m.icd.is_none() {
+                msg += &format!(" (no nvidia-x11 {} left in /nix/store to use meanwhile)", m.kernel);
+            }
+        }
+        if saw_cpu {
+            msg += "; a CPU device (llvmpipe) is there, but ame draws on it only with gpu = \"cpu\" (--gpu cpu)";
+        }
+        bail!(msg);
         };
 
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -960,4 +995,63 @@ pub fn barrier(
         .image(image)
         .subresource_range(range)];
     unsafe { d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
+}
+
+/// The NVIDIA kernel module and the user-space driver the Vulkan loader would
+/// use disagree: after a NixOS rebuild, /run/opengl-driver moves to the new
+/// driver while the old module stays loaded until a reboot, and the new
+/// driver then reports no GPU at all.
+struct NvidiaMismatch {
+    /// The loaded kernel module's version.
+    kernel: String,
+    /// The Vulkan manifest of a driver of that version still in the store.
+    icd: Option<std::path::PathBuf>,
+}
+
+fn nvidia_mismatch() -> Option<NvidiaMismatch> {
+    let ver = std::fs::read_to_string("/proc/driver/nvidia/version").ok()?;
+    let kernel = kernel_module_version(&ver)?;
+    let dir = std::path::Path::new("/run/opengl-driver/share/vulkan/icd.d");
+    let manifests: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("nvidia"))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect();
+    // No NVIDIA manifest there (not NixOS, or no NVIDIA user space): nothing
+    // to say. One naming the kernel's version: they agree.
+    if manifests.is_empty() || manifests.iter().any(|m| m.contains(&format!("-{kernel}/"))) {
+        return None;
+    }
+    let suffix = format!("-{kernel}");
+    let icd = std::fs::read_dir("/nix/store").ok().and_then(|d| {
+        d.flatten().find_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if !(n.contains("-nvidia-x11-") && n.ends_with(&suffix)) {
+                return None;
+            }
+            let p = e.path().join("share/vulkan/icd.d/nvidia_icd.json");
+            p.is_file().then_some(p)
+        })
+    });
+    Some(NvidiaMismatch { kernel, icd })
+}
+
+/// "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.73.04  Release Build ..."
+fn kernel_module_version(s: &str) -> Option<String> {
+    let line = s.lines().find(|l| l.starts_with("NVRM version"))?;
+    line.split_whitespace()
+        .find(|w| w.split('.').count() >= 2 && w.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_the_kernel_module_version() {
+        let open = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.73.04  Release Build  (nixbld@)  \nGCC version: x\n";
+        assert_eq!(super::kernel_module_version(open).as_deref(), Some("620.73.04"));
+        let closed = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.120  Fri Sep 13 10:10:01 UTC 2024\n";
+        assert_eq!(super::kernel_module_version(closed).as_deref(), Some("550.120"));
+    }
 }

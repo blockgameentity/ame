@@ -55,7 +55,8 @@ pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> Fram
     let sched = schedule::intensity(f.t) as f32;
     let i = f.intensity.unwrap_or(sched * cfg.intensity) * (1.0 - f.calm * 0.85);
     let slow = schedule::slow(f.t);
-    let (moon, moonx) = scene::moon(&f.pano, f.t, f.loc);
+    let (moon, moonx) = scene::moon(&f.pano, f.t, f.loc, cfg.moon);
+    let (sun, sunx) = scene::sun(&f.pano, f.t, f.loc, cfg.sun);
     let still = 1.0 - f.calm;
     FrameUniform {
         res: [f.width as f32, f.height as f32, 1.0 / f.width as f32, 1.0 / f.height as f32],
@@ -83,6 +84,8 @@ pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> Fram
         moonx,
         audio: f.audio.map(|a| a * still),
         ripples: f.ripples,
+        sun,
+        sunx,
     }
 }
 
@@ -118,7 +121,9 @@ fn usage() -> ! {
   ame render [--output NAME | --size WxH] [--t SECONDS] [--frames N]
              [--fps F] [--warmup SECONDS] [--intensity 0..1] [--calm] [--scale S]
              [--debug N] [--quality 0..2] [--every] [--out FILE.png] [--config FILE]
-             [--rt on|off] [--audio BASS,MIDS,HIGHS,BEAT] [--ripple X_MM,Y_MM,AGE_S]
+             [--rt on|off] [--gpu NAME|cpu] [--moon real|always] [--sun on|off]
+             [--audio BASS,MIDS,HIGHS,BEAT]
+             [--ripple X_MM,Y_MM,AGE_S]
   ame ctl ping|status|calm [on|off|toggle]|pause|resume|reload|quit"
     );
     std::process::exit(2)
@@ -141,7 +146,7 @@ fn main() -> Result<()> {
     }
 }
 
-fn render(cfg: Config, args: &[String]) -> Result<()> {
+fn render(mut cfg: Config, args: &[String]) -> Result<()> {
     let mut output = None;
     let mut quality = 2;
     let (mut w, mut h) = (3440u32, 1440u32);
@@ -179,6 +184,13 @@ fn render(cfg: Config, args: &[String]) -> Result<()> {
             "--every" => every = true,
             "--out" => out = PathBuf::from(val()),
             "--rt" => rt = val() == "on",
+            "--gpu" => cfg.gpu = val(),
+            "--sun" => cfg.sun = val() == "on",
+            "--moon" => cfg.moon = match val().as_str() {
+                "always" => config::MoonMode::Always,
+                "real" => config::MoonMode::Real,
+                _ => usage(),
+            },
             "--audio" => {
                 let v = list(&val())?;
                 anyhow::ensure!(v.len() == 4, "--audio BASS,MIDS,HIGHS,BEAT");

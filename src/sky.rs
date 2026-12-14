@@ -62,24 +62,8 @@ pub fn moon(t: f64, lat: f64, lon: f64) -> Moon {
         + 0.0078 * c(235.7, 890534.23)
         + 0.0028 * c(269.9, 954397.70));
     // Sun: ecliptic longitude.
-    let g = r(357.528 + 0.9856003 * n);
-    let lsun = r(280.460 + 0.9856474 * n + 1.915 * g.sin() + 0.020 * (2.0 * g).sin());
-    let eps = r(23.439 - 0.0000004 * n);
-    let lst = r(280.46061837 + 360.98564736629 * n + lon);
-    let phi = r(lat);
-    // Ecliptic -> local east, north, up.
-    let enu = |lam: f64, bet: f64| -> V3 {
-        let x = bet.cos() * lam.cos();
-        let y = bet.cos() * lam.sin() * eps.cos() - bet.sin() * eps.sin();
-        let z = bet.cos() * lam.sin() * eps.sin() + bet.sin() * eps.cos();
-        let (ra, dec) = (y.atan2(x), z.clamp(-1.0, 1.0).asin());
-        let h = lst - ra;
-        [
-            -dec.cos() * h.sin(),
-            dec.sin() * phi.cos() - dec.cos() * h.cos() * phi.sin(),
-            dec.sin() * phi.sin() + dec.cos() * h.cos() * phi.cos(),
-        ]
-    };
+    let lsun = sun_longitude(n);
+    let enu = |lam: f64, bet: f64| enu(n, lat, lon, lam, bet);
     let m = enu(lam, bet);
     let sun = enu(lsun, 0.0);
     let alt0 = m[2].clamp(-1.0, 1.0).asin();
@@ -93,6 +77,38 @@ pub fn moon(t: f64, lat: f64, lon: f64) -> Moon {
     let up = norm(sub([0.0, 0.0, 1.0], scale(m, m[2])));
     let right = cross(m, up);
     Moon { alt, az, lit: (1.0 - ce) / 2.0, limb: dot(toward, up).atan2(dot(toward, right)) }
+}
+
+/// The sun at unix time `t` from `lat`, `lon` (degrees): altitude and
+/// azimuth as for the moon (lit 1, limb 0: it is drawn as a full disc).
+pub fn sun(t: f64, lat: f64, lon: f64) -> Moon {
+    let n = t / 86400.0 + 2440587.5 - 2451545.0;
+    let s = enu(n, lat, lon, sun_longitude(n), 0.0);
+    Moon { alt: s[2].clamp(-1.0, 1.0).asin(), az: s[0].atan2(s[1]).rem_euclid(TAU), lit: 1.0, limb: 0.0 }
+}
+
+/// The sun's ecliptic longitude, `n` days after J2000 (radians).
+fn sun_longitude(n: f64) -> f64 {
+    let g = (357.528 + 0.9856003 * n).to_radians();
+    (280.460 + 0.9856474 * n + 1.915 * g.sin() + 0.020 * (2.0 * g).sin()).to_radians()
+}
+
+/// Ecliptic longitude and latitude, `n` days after J2000, as a unit vector
+/// in local east, north, up at `lat`, `lon` (degrees).
+fn enu(n: f64, lat: f64, lon: f64, lam: f64, bet: f64) -> V3 {
+    let eps = (23.439 - 0.0000004 * n).to_radians();
+    let lst = (280.46061837 + 360.98564736629 * n + lon).to_radians();
+    let phi = lat.to_radians();
+    let x = bet.cos() * lam.cos();
+    let y = bet.cos() * lam.sin() * eps.cos() - bet.sin() * eps.sin();
+    let z = bet.cos() * lam.sin() * eps.sin() + bet.sin() * eps.cos();
+    let (ra, dec) = (y.atan2(x), z.clamp(-1.0, 1.0).asin());
+    let h = lst - ra;
+    [
+        -dec.cos() * h.sin(),
+        dec.sin() * phi.cos() - dec.cos() * h.cos() * phi.sin(),
+        dec.sin() * phi.sin() + dec.cos() * h.cos() * phi.cos(),
+    ]
 }
 
 /// Where the moon goes in the panorama: (yaw, v = tan elevation), radians.
@@ -111,9 +127,40 @@ pub fn place(m: &Moon, lat: f64, left: f64, right: f64, v_top: f64, radius: f64)
     let yaw = if u < 0.0 { -u * lo } else { u * hi };
     // Height: real altitude scaled into the strip above the horizon; below
     // the horizon it keeps sinking (the sea covers it).
-    let v_max = (v_top - 1.6 * radius).max(2.0 * radius);
-    let v = v_max * (m.alt / 70f64.to_radians()).min(1.0);
+    let v = v_max(v_top, radius) * (m.alt / 70f64.to_radians()).min(1.0);
     (yaw, v)
+}
+
+/// The height (tan elevation) that `place` gives an altitude of 70° and up.
+pub fn v_max(v_top: f64, radius: f64) -> f64 {
+    (v_top - 1.6 * radius).max(2.0 * radius)
+}
+
+/// The stretch of time around `t` in which the moon is lower than `alt`
+/// (radians): (start, end), unix s, each to about 10 s. Where it stays down
+/// for days (near the poles) the ends are cut off at about a day and a half.
+pub fn below_span(t: f64, lat: f64, lon: f64, alt: f64) -> (f64, f64) {
+    const STEP: f64 = 600.0;
+    const LIMIT: f64 = 36.0 * 3600.0;
+    let low = |t: f64| moon(t, lat, lon).alt < alt;
+    let edge = |dir: f64| -> f64 {
+        let mut a = t;
+        while (a - t).abs() < LIMIT {
+            let b = a + dir * STEP;
+            if !low(b) {
+                // The crossing is between a (low) and b (not): bisect.
+                let (mut lo, mut hi) = (a, b);
+                while (hi - lo).abs() > 10.0 {
+                    let m = 0.5 * (lo + hi);
+                    if low(m) { lo = m } else { hi = m }
+                }
+                return 0.5 * (lo + hi);
+            }
+            a = b;
+        }
+        a
+    };
+    (edge(-1.0), edge(1.0))
 }
 
 /// Latitude and longitude (degrees) of the system time zone's principal
@@ -197,6 +244,36 @@ mod tests {
         assert!(a < -0.5 && b > 0.5, "{a} {b}");
         let south = Moon { alt: 0.3, az: PI, lit: 1.0, limb: 0.0 };
         assert!(place(&south, 55.0, -1.4, 1.1, 0.3, 0.045).0.abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_span_below_brackets_the_moon_being_down() {
+        // 2026-12-14 07:44 CET from Copenhagen: a waxing crescent, down since
+        // the evening before and rising before noon.
+        let t = 1797230640.0;
+        let (lat, lon) = (55.7, 12.6);
+        assert!(moon(t, lat, lon).alt < 0.0);
+        let (a, b) = below_span(t, lat, lon, 0.0);
+        assert!(a < t && t < b);
+        assert!((b - a) > 10.0 * 3600.0 && (b - a) < 20.0 * 3600.0, "{} h", (b - a) / 3600.0);
+        // The ends are the horizon crossings.
+        assert!(moon(a - 60.0, lat, lon).alt > 0.0 && moon(a + 60.0, lat, lon).alt < 0.0);
+        assert!(moon(b - 60.0, lat, lon).alt < 0.0 && moon(b + 60.0, lat, lon).alt > 0.0);
+    }
+
+    #[test]
+    fn the_winter_sun_over_copenhagen() {
+        // 2026-12-14 from 55.7 N, 12.6 E: sunrise 08:37 and sunset 15:38 CET
+        // (the centre crosses the true horizon a little later and earlier),
+        // highest (about 11°) near 12:08, in the south.
+        let day = 1797206400.0; // 00:00 UTC
+        let at = |h: f64| sun(day + h * 3600.0, 55.7, 12.6);
+        assert!(at(8.0).alt > 0.0 && at(8.0).alt < 0.07, "{}", at(8.0).alt.to_degrees()); // 09:00 CET
+        assert!(at(7.0).alt < 0.0);
+        assert!(at(14.75).alt < 0.0); // 15:45 CET
+        let noon = at(11.13);
+        assert!((noon.alt.to_degrees() - 10.9).abs() < 0.5, "{}", noon.alt.to_degrees());
+        assert!((noon.az.to_degrees() - 180.0).abs() < 3.0, "{}", noon.az.to_degrees());
     }
 
     #[test]

@@ -28,6 +28,15 @@ pub struct Config {
     /// Latitude and longitude (degrees) for the real moon. Unset: the system
     /// time zone's principal city (tzdata), which is near enough.
     pub location: Option<[f64; 2]>,
+    /// "real": the moon is drawn only while the real one is up. "always":
+    /// while it is down, a stand-in with tonight's phase rises at the left
+    /// end of the desk, crosses the sky and sets at the right end just as the
+    /// real one comes back (they swap places only while under the sea).
+    pub moon: MoonMode,
+    /// The real sun, drawn into the night: a blush disc (Renai's soft companion
+    /// to the red) in a corona of hairlines, with its own blush road on the
+    /// water. The sky stays night.
+    pub sun: bool,
     /// Let the music playing on the default output move the picture.
     pub music: bool,
     /// VK_LOADER_DRIVERS_SELECT for the daemon, e.g. "*radeon*" so a PRIME
@@ -35,6 +44,14 @@ pub struct Config {
     pub vulkan_drivers: String,
     pub palette: Palette,
     pub output: BTreeMap<String, OutputConfig>,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MoonMode {
+    #[default]
+    Real,
+    Always,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -112,6 +129,8 @@ impl Default for Config {
             vulkan_drivers: String::new(),
             ray_tracing: "auto".into(),
             location: None,
+            moon: MoonMode::Real,
+            sun: false,
             music: true,
             palette: Palette::default(),
             output: BTreeMap::new(),

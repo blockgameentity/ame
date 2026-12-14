@@ -220,7 +220,9 @@ vec3 accentTint() { return pal(ACCENT) / max(lum(pal(ACCENT)), 1e-3); }
 // Haze toward the horizon glow, by distance.
 vec3 horizonColor(vec3 rd) {
     float a = acos(clamp(dot(rd, F.moon.xyz), -1.0, 1.0));
-    return pal(OVERLAY) * 0.8 + pal(ACCENT) * 0.010 * exp(-a / 0.5) * moonLight();
+    float as = acos(clamp(dot(rd, F.sun.xyz), -1.0, 1.0));
+    return pal(OVERLAY) * 0.8 + pal(ACCENT) * 0.010 * exp(-a / 0.5) * moonLight()
+         + sunCol() * 0.012 * exp(-as / 0.5) * sunLight();
 }
 
 // ------------------------------------------------------------ HPPD warp
@@ -234,6 +236,11 @@ vec2 warp(vec2 desk, vec2 focus) {
     // The moon stays round: the flow goes around its disc.
     float dm = length(desk - focus) / (F.moon.w / F.pano.x);
     d *= smoothstep(1.25, 3.0, dm);
+    // So does the sun, rays and all.
+    if (sunLight() > 0.0) {
+        float ds = length(desk - deskOfPano(panoOfDir(F.sun.xyz))) / (F.sun.w / F.pano.x);
+        d *= smoothstep(1.8, 3.5, ds);
+    }
     float amp = (0.45 + 2.0 * I) * (1.0 - calm()) * (1.0 + 0.5 * F.audio.x);
     float br = sin(F.slow.x) * (0.0018 + 0.007 * I) * (1.0 - calm());
     return desk + d * amp + (desk - focus) * br;
@@ -330,6 +337,50 @@ vec3 moonDisc(vec3 rd, float opx, out float cover) {
     return mix(c, base * 0.4, limb * 0.8);
 }
 
+// The night sun: a flat blush disc, lighter inside an inked ring, with an
+// inked limb, and round it a corona engraved in hairlines: seventy-odd
+// rays of uneven length, thinning and fading outward, each slowly
+// breathing, the whole turning about once in an hour and a half. No phase,
+// no craters: nothing like the moon.
+vec3 sunDisc(vec3 rd, float opx, out float cover) {
+    cover = 0.0;
+    vec3 L = F.sun.xyz;
+    float R = F.sun.w;
+    if (sunLight() <= 0.0 || dot(rd, L) < cos(2.4 * R)) return vec3(0);
+    vec3 mx = normalize(cross(vec3(0, 1, 0), L)), my = cross(L, mx);
+    vec2 q = vec2(dot(rd, mx), dot(rd, my)) / R;
+    float r = length(q);
+    float pq = opx / R;
+    vec3 col = sunCol();
+    vec3 ink = pal(BG) * 0.5 + col * 0.12;
+    if (r < 1.0 + pq) {
+        cover = 1.0 - smoothstep(1.0 - pq, 1.0 + pq, r);
+        vec3 c = mix(col * 0.8, col * 0.55, smoothstep(0.6, 0.64, r));
+        c = mix(c, ink, line(abs(r - 0.62) / pq, 0.8) * 0.8);
+        return mix(c, ink, line(abs(r - (1.0 - 1.5 * pq)) / pq, 0.9) * 0.85);
+    }
+    // Whole turns per wrap of slow.y (and whole breaths per wrap of T()):
+    // nothing jumps when either wraps.
+    const float N = 72.0;
+    float th = atan(q.y, q.x) + F.slow.y * TAU * 4.0 / 1024.0;
+    float kc = floor(th * N / TAU);
+    float amt = 0.0;
+    for (int j = -1; j <= 1; j++) {
+        float k = kc + float(j);
+        vec3 h = hash33(vec3(mod(k, N), 5.1, 9.3 + float(F.info.z)));
+        float a = (k + 0.5 + (h.x - 0.5) * 0.7) * TAU / N;
+        float len = mix(0.18, 0.75, h.y * h.y) * (mod(k, 6.0) < 0.5 ? 1.5 : 1.0);
+        len *= 1.0 + 0.15 * sin(T() * TAU * 16.0 / 1024.0 + h.z * TAU);
+        float f = (r - 1.08) / len;
+        if (f < 0.0 || f > 1.0) continue;
+        float off = abs(th - a) * r / pq;  // pixels off the ray's axis
+        float l = line(off, mix(0.7, 0.35, f)) * smoothstep(0.0, 0.08, f) * pow(1.0 - f, 1.5);
+        amt = max(amt, l);
+    }
+    cover = amt;
+    return col * 0.7;
+}
+
 // Cirrus: long thin wisps drawn as a few parallel ink lines, drifting right.
 // Across the moon they read as dark strokes over the disc.
 // Cirrus: long soft ribbons streaming across the sky (no outlines), faintly
@@ -370,6 +421,14 @@ vec3 sky(vec3 rd, vec3 rdStars, vec2 P, float opx) {
     vec3 c = pal(BG) * 0.9;
     c += pal(OVERLAY) * 0.6 * exp(-max(v, 0.0) / 0.09);
     c += pal(ACCENT) * (0.012 * exp(-a / 0.4) + 0.05 * exp(-max(a - F.moon.w, 0.0) / 0.035)) * moonLight();
+    // The night sun: a blush glow round it and a warm band low on the horizon
+    // beneath it; the sky stays night.
+    if (sunLight() > 0.0) {
+        float as = acos(clamp(dot(rd, F.sun.xyz), -1.0, 1.0));
+        float dyaw = abs(mod(P.x - panoOfDir(F.sun.xyz).x + PI, TAU) - PI);
+        c += sunCol() * (0.006 * exp(-as / 0.3) + 0.04 * exp(-max(as - F.sun.w, 0.0) / 0.035)) * sunLight();
+        c += sunCol() * 0.012 * exp(-max(v, 0.0) / 0.035) * exp(-dyaw / 0.35) * sunLight();
+    }
 
     // The sky turns: stars and Milky Way rotate about a pole low in the
     // north-west, one turn in about two hours (trails make them streak).
@@ -385,6 +444,10 @@ vec3 sky(vec3 rd, vec3 rdStars, vec2 P, float opx) {
 
     c += shootingStar(P, opx);
 
+    // The sun behind the moon (near new moon the crescent can cross it).
+    float sc;
+    vec3 sd = sunDisc(rd, opx, sc);
+    c = mix(c, sd, sc);
     float cover;
     vec3 md = moonDisc(rd, opx, cover);
     return wisps(mix(c, md, cover), P, opx, cover);
@@ -421,31 +484,38 @@ vec3 bioGlow(vec3 p, float t, float opx) {
     return pal(ACCENT) * patchy * (0.04 * crest + 0.6 * sp * (0.4 + crest)) * boost * (1.0 - calm());
 }
 
-// The water's colour at one point: normal `n`, unresolved slope variance
-// `var`, `lit` = 0 where a crest shades it from the moon, `refl` = what the
-// reflected ray sees.
-vec3 water(vec3 rd, float t, vec3 n, float var, float lit, vec3 refl) {
-    vec3 L = F.moon.xyz;
-    vec3 acc = pal(ACCENT);
-    float cosv = max(dot(-rd, n), 0.0);
-    float fres = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
-    // Cel: faces turned to the moon a step lighter, unless a crest shades them.
-    float ml = moonLight();
-    float face = smoothstep(0.22, 0.27, dot(n, L)) * lit * smoothstep(0.1, 0.4, ml);
-    vec3 deep = mix(pal(BG) * 0.75, mix(pal(BG), pal(SURFACE), 0.8), face);
-    vec3 c = mix(deep, refl, clamp(fres * 1.15, 0.0, 1.0));
-
-    // The moon's road: facets that mirror the moon (their slope against the
-    // half vector's), spread by the unresolved ripples and the disc's size,
-    // cut into two hard cels. Shaded facets mirror nothing.
-    vec3 H = normalize(L - rd);
+// A light's road on the water: facets that mirror it (their slope against
+// the half vector's), spread by the unresolved ripples and the disc's size,
+// cut into two hard cels. Shaded facets mirror nothing.
+vec3 lightRoad(vec3 c, vec3 rd, vec3 n, float var, vec4 L, float lit, float light, vec3 col) {
+    if (light <= 0.0) return c;
+    vec3 H = normalize(L.xyz - rd);
     vec2 dlt = -H.xz / H.y + n.xz / n.y;
-    float v = var + F.moon.w * F.moon.w * 0.25;
+    float v = var + L.w * L.w * 0.25;
     float g = exp(-dot(dlt, dlt) / (2.0 * v)) * lit;
     float band = smoothstep(0.10, 0.15, g);
     float core = smoothstep(0.5, 0.58, g);
-    c = mix(c, acc * 0.4, band * 0.65 * ml);
-    c = mix(c, mix(acc, pal(FG), 0.35) * 0.95, core * smoothstep(0.2, 0.6, ml));
+    c = mix(c, col * 0.4, band * 0.65 * light);
+    return mix(c, mix(col, pal(FG), 0.35) * 0.95, core * smoothstep(0.2, 0.6, light));
+}
+
+// The water's colour at one point: normal `n`, unresolved slope variance
+// `var`, `litM`, `litS` = 0 where a crest shades it from the moon, the sun,
+// `refl` = what the reflected ray sees.
+vec3 water(vec3 rd, float t, vec3 n, float var, float litM, float litS, vec3 refl) {
+    float cosv = max(dot(-rd, n), 0.0);
+    float fres = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
+    // Cel: faces turned to the moon or the sun a step lighter, unless a
+    // crest shades them.
+    float ml = moonLight(), sl = sunLight();
+    float face = max(smoothstep(0.22, 0.27, dot(n, F.moon.xyz)) * litM * smoothstep(0.1, 0.4, ml),
+                     smoothstep(0.22, 0.27, dot(n, F.sun.xyz)) * litS * smoothstep(0.1, 0.4, sl));
+    vec3 deep = mix(pal(BG) * 0.75, mix(pal(BG), pal(SURFACE), 0.8), face);
+    vec3 c = mix(deep, refl, clamp(fres * 1.15, 0.0, 1.0));
+
+    // A pink road under the moon, a blush one under the sun.
+    c = lightRoad(c, rd, n, var, F.sun, litS, sl, sunCol());
+    c = lightRoad(c, rd, n, var, F.moon, litM, ml, pal(ACCENT));
 
     float haze = 1.0 - exp(-t / 1400.0);
     return mix(c, horizonColor(rd), haze * 0.85);
@@ -476,17 +546,25 @@ vec3 nearSea(vec3 ro, vec3 rd, float t, vec2 P, float opx) {
     vec2 slope = hg.yz + rp.slope;
     vec3 n = normalize(vec3(-slope.x, 1.0, -slope.y));
     vec3 ng = normalize(vec3(-hg.y, 1.0, -hg.z));
-    vec3 L = F.moon.xyz;
+    // Only one light casts crest shadows: the brighter of the moon and the
+    // sun. Where they are close, a fixed per-pixel pattern picks, so the
+    // shadows pass from one to the other over minutes, without a pop.
+    float ml = moonLight(), sl = sunLight();
+    float wS = smoothstep(0.35, 0.65, sl / max(sl + ml, 1e-4));
+    bool toSun = hash12(floor(gl_FragCoord.xy) + 0.5) < wS;
+    vec4 K = toSun ? F.sun : F.moon;
+    vec3 L = K.xyz;
 
-    // Shadow: one ray per pixel to one of two points across the moon's disc,
-    // in a checkerboard: at this resolution it reads as a soft penumbra.
+    // Shadow: one ray per pixel to one of two points across the light's
+    // disc, in a checkerboard: at this resolution it reads as a soft penumbra.
     float lit = 1.0;
     if (F.info.x >= 1u) {
         vec3 mx = normalize(cross(vec3(0, 1, 0), L)), my = cross(L, mx);
         float k = float((uint(gl_FragCoord.x) + uint(gl_FragCoord.y)) & 1u) * 2.0 - 1.0;
-        vec2 o = 0.7 * F.moon.w * vec2(0.6, 0.8) * k;
+        vec2 o = 0.7 * K.w * vec2(0.6, 0.8) * k;
         lit = seaOccluded(p + ng * 0.03, normalize(L + mx * o.x + my * o.y), 120.0) ? 0.0 : 1.0;
     }
+    float litM = toSun ? 1.0 : lit, litS = toSun ? lit : 1.0;
 
     // Reflection: low rays can meet the back of the next wave.
     vec3 r = reflect(rd, n);
@@ -511,7 +589,7 @@ vec3 nearSea(vec3 ro, vec3 rd, float t, vec2 P, float opx) {
             refl += skyR / 3.0;
         }
     }
-    vec3 c = water(rd, t, n, rp.var, lit, refl);
+    vec3 c = water(rd, t, n, rp.var, litM, litS, refl);
     c += bioGlow(p, t, opx);
 
     // Ink along the crests, antialiased: if a ray 2.2 px higher passes over
@@ -537,7 +615,7 @@ vec3 farSea(vec3 ro, vec3 rd, float t, float opx) {
     vec3 n = normalize(vec3(-rp.slope.x, 1.0, -rp.slope.y));
     vec3 r = reflect(rd, n);
     r.y = max(r.y, 0.004);
-    return water(rd, t, n, rp.var, 1.0, skyRefl(normalize(r), opx));
+    return water(rd, t, n, rp.var, 1.0, 1.0, skyRefl(normalize(r), opx));
 }
 
 // ----------------------------------------------------------------- roses
@@ -627,6 +705,16 @@ Rose rose(int j) {
         float side = sky.x < md.x ? -1.0 : 1.0;
         sky.x = clamp(md.x + side * 2.5 * mr, x0, x1);
         if (length(sky - md) < 2.5 * mr) sky.y = max(o.y + 0.1 * sz.y, md.y - 2.5 * mr);
+    }
+    // Nor on the sun and its rays.
+    if (sunLight() > 0.0) {
+        vec2 sd = deskOfPano(panoOfDir(F.sun.xyz));
+        float sr = 3.0 * F.sun.w / F.pano.x;
+        if (length(sky - sd) < sr) {
+            float side = sky.x < sd.x ? -1.0 : 1.0;
+            sky.x = clamp(sd.x + side * sr, x0, x1);
+            if (length(sky - sd) < sr) sky.y = max(o.y + 0.1 * sz.y, sd.y - sr);
+        }
     }
     s.sky = panoOf(sky);
 
@@ -811,9 +899,11 @@ vec4 rose3D(vec2 q, mat3 R, float open, float px, float stem, vec3 Lv, out float
     return vec4(col, alpha);
 }
 
-// The moon as seen from the rose, in view space: mostly behind it.
+// The light as seen from the rose, in view space: mostly behind it. The
+// moon's, or the sun's where that is the brighter (moving smoothly between).
 vec3 roseLight(vec2 at) {
-    vec2 m = panoOfDir(F.moon.xyz);
+    float ml = moonLight(), sl = sunLight();
+    vec2 m = mix(panoOfDir(F.moon.xyz), panoOfDir(F.sun.xyz), smoothstep(0.35, 0.65, sl / max(sl + ml, 1e-4)));
     float dy = m.x - at.x;
     return normalize(vec3(sin(dy), 0.3 + (m.y - at.y), -cos(dy)));
 }
@@ -959,6 +1049,11 @@ vec3 crestDashes(vec3 c, vec3 p, vec3 rd, float t, vec2 P) {
     float road = exp(-pow((P.x - mp.x) / (0.03 + 1.6 * abs(rd.y)), 2.0));
     road *= moonLight();
     vec3 lc = mix(mix(pal(MUTED), pal(FG), 0.25) * 0.5, mix(pal(ACCENT), pal(FG), 0.3) * 0.9, road);
+    if (sunLight() > 0.0) {
+        vec2 sp = panoOfDir(F.sun.xyz);
+        float sroad = exp(-pow((P.x - sp.x) / (0.03 + 1.6 * abs(rd.y)), 2.0)) * sunLight();
+        lc = mix(lc, mix(sunCol(), pal(FG), 0.3) * 0.9, sroad);
+    }
     // Far crests in a glowing patch carry its colour.
     lc = mix(lc, pal(ACCENT) * 0.7, bioPatch(p.xz) * 0.55 * (1.0 + 0.5 * F.audio.x));
     return mix(c, lc, amt * 0.8);

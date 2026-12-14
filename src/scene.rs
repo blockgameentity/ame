@@ -9,6 +9,8 @@
 //! frame while the BVH never changes. Past the tiles the sea is a plane with
 //! filtered wave normals.
 
+use crate::config::MoonMode;
+
 /// The moon's angular radius (anime-sized: about ten times the real one).
 /// Degrees. Where it stands and how much is lit is the real moon (sky.rs).
 pub const MOON_RADIUS: f32 = 2.6;
@@ -203,14 +205,17 @@ pub fn layout(outputs: &[OutputGeom]) -> (Pano, Vec<Slice>) {
 /// The real moon at unix time `t` seen from `loc` (lat, lon), placed in the
 /// panorama: (direction x right, y up, z ahead, angular radius) and (lit
 /// fraction, bright-limb angle, above the horizon 0..1, 0).
-pub fn moon(p: &Pano, t: f64, loc: (f64, f64)) -> ([f32; 4], [f32; 4]) {
+pub fn moon(p: &Pano, t: f64, loc: (f64, f64), mode: MoonMode) -> ([f32; 4], [f32; 4]) {
     let m = crate::sky::moon(t, loc.0, loc.1);
     let rad = p.rad_per_mm as f64;
     let radius = (MOON_RADIUS as f64).to_radians();
     let left = (p.bounds[0] - p.yaw0_mm) as f64 * rad;
     let right = (p.bounds[2] - p.yaw0_mm) as f64 * rad;
     let v_top = (p.horizon_mm - p.bounds[1]) as f64 * rad;
-    let (yaw, v) = crate::sky::place(&m, loc.0, left, right, v_top, radius);
+    let (mut yaw, mut v) = crate::sky::place(&m, loc.0, left, right, v_top, radius);
+    if mode == MoonMode::Always && v < -SUNK * radius {
+        (yaw, v) = stand_in(t, loc, left, right, v_top, radius);
+    }
     let l = (1.0 + v * v).sqrt();
     let dir = [yaw.sin() / l, v / l, yaw.cos() / l];
     let s = ((v + radius) / (1.3 * radius)).clamp(0.0, 1.0);
@@ -219,6 +224,63 @@ pub fn moon(p: &Pano, t: f64, loc: (f64, f64)) -> ([f32; 4], [f32; 4]) {
         [dir[0] as f32, dir[1] as f32, dir[2] as f32, radius as f32],
         [m.lit as f32, m.limb as f32, up as f32, 0.0],
     )
+}
+
+/// The night sun's angular radius (degrees): a little smaller than the moon,
+/// its rays reach past it.
+pub const SUN_RADIUS: f32 = 2.2;
+
+/// The real sun (`sun = true`), placed like the moon: direction and angular
+/// radius, and x how far above the horizon it is (0..1). Off, it is put far
+/// below the sea, where nothing sees it.
+pub fn sun(p: &Pano, t: f64, loc: (f64, f64), on: bool) -> ([f32; 4], [f32; 4]) {
+    let radius = (SUN_RADIUS as f64).to_radians();
+    let rad = p.rad_per_mm as f64;
+    let left = (p.bounds[0] - p.yaw0_mm) as f64 * rad;
+    let right = (p.bounds[2] - p.yaw0_mm) as f64 * rad;
+    let v_top = (p.horizon_mm - p.bounds[1]) as f64 * rad;
+    let s = crate::sky::sun(t, loc.0, loc.1);
+    let (yaw, v) = crate::sky::place(&s, loc.0, left, right, v_top, radius);
+    let v = if on { v } else { -1.0 };
+    let l = (1.0 + v * v).sqrt();
+    let k = ((v + radius) / (1.3 * radius)).clamp(0.0, 1.0);
+    (
+        [(yaw.sin() / l) as f32, (v / l) as f32, (yaw.cos() / l) as f32, radius as f32],
+        [(k * k * (3.0 - 2.0 * k)) as f32, 0.0, 0.0, 0.0],
+    )
+}
+
+/// Below this many radii under the horizon the drawn moon is wholly under
+/// the sea, and nothing it lights is lit any more (moonx.z is 0).
+const SUNK: f64 = 1.1;
+
+/// `moon = "always"`: where the stand-in moon is while the real one is out
+/// of sight. Over the time the real one is sunk it takes its own path: up
+/// out of the sea at the left end of the desk, an arc to half the height of
+/// the sky, down into the sea at the right end. Both ends are sunk, so the
+/// real moon and the stand-in only ever trade places under water.
+fn stand_in(t: f64, loc: (f64, f64), left: f64, right: f64, v_top: f64, radius: f64) -> (f64, f64) {
+    use std::cell::Cell;
+    thread_local! {
+        // (lat, lon, altitude limit, start, end): one span lasts hours.
+        static SPAN: Cell<Option<[f64; 5]>> = const { Cell::new(None) };
+    }
+    let v_max = crate::sky::v_max(v_top, radius);
+    let sunk_alt = -SUNK * radius / v_max * 70f64.to_radians();
+    let (a, b) = SPAN.with(|c| match c.get() {
+        Some([la, lo, al, a, b]) if la == loc.0 && lo == loc.1 && al == sunk_alt && a <= t && t <= b => (a, b),
+        _ => {
+            let (a, b) = crate::sky::below_span(t, loc.0, loc.1, sunk_alt);
+            c.set(Some([loc.0, loc.1, sunk_alt, a, b]));
+            (a, b)
+        }
+    });
+    let s = ((t - a) / (b - a).max(1.0)).clamp(0.0, 1.0);
+    let margin = 1.6 * radius;
+    let yaw = (left + margin) + s * ((right - margin) - (left + margin));
+    let low = -SUNK * radius;
+    let v = low + (0.5 * v_max - low) * (std::f64::consts::PI * s).sin();
+    (yaw, v)
 }
 
 /// One frame's uniforms; layout matches shaders/common.glsl (std140, vec4s).
@@ -258,6 +320,10 @@ pub struct FrameUniform {
     pub audio: [f32; 4],
     /// window ripples on the sea: desk x, y (mm), age (s), strength (0 = none)
     pub ripples: [[f32; 4]; 4],
+    /// the night sun: direction, angular radius
+    pub sun: [f32; 4],
+    /// x above the horizon (0..1), yzw unused
+    pub sunx: [f32; 4],
 }
 
 #[cfg(test)]
@@ -288,6 +354,29 @@ mod tests {
         // Straight ahead is the middle of the ultrawide.
         assert!((pano.yaw0_mm - 943.0).abs() < 0.5);
         assert!((pano.bounds[2] - 1645.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn always_a_moon_and_it_never_jumps_in_sight() {
+        let (pano, _) = layout(&desk());
+        let loc = (55.7, 12.6);
+        // 2026-12-14 06:44 UTC: the real moon is well down.
+        let t = 1797230640.0;
+        let (real, _) = moon(&pano, t, loc, MoonMode::Real);
+        let (always, x) = moon(&pano, t, loc, MoonMode::Always);
+        assert!(real[1] < 0.0, "the real moon is down");
+        assert!(always[1] > 0.0 && x[2] > 0.99, "a moon is up: {always:?} {x:?}");
+        // Over a day, in steps of a minute: wherever the drawn moon moves by
+        // more than a real minute's worth, it is under the sea on both sides.
+        let mut last = moon(&pano, t - 43200.0, loc, MoonMode::Always);
+        for k in 1..1440 {
+            let now = moon(&pano, t - 43200.0 + k as f64 * 60.0, loc, MoonMode::Always);
+            let step = (0..3).map(|i| (now.0[i] - last.0[i]).abs()).fold(0.0, f32::max);
+            if step > 0.01 {
+                assert!(last.1[2] == 0.0 && now.1[2] == 0.0, "a jump in sight at minute {k}: {step}");
+            }
+            last = now;
+        }
     }
 
     #[test]

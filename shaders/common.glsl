@@ -21,6 +21,8 @@ layout(std140, set = 0, binding = 0) uniform FrameU {
     vec4 moonx;     // real moon: lit fraction, bright-limb angle, above the horizon (0..1), -
     vec4 audio;     // music: bass, mids, highs, beat (0..1)
     vec4 ripples[4]; // window ripples: desk x, y (mm), age (s), strength (0 = none)
+    vec4 sun;       // night sun: direction, angular radius
+    vec4 sunx;      // night sun: above the horizon (0..1), -, -, -
 } F;
 
 layout(set = 0, binding = 3) uniform sampler2D sceneTex;
@@ -37,6 +39,7 @@ layout(set = 0, binding = 5) uniform sampler2D trailTex;
 #define MUTED 6
 #define FG 7
 #define ACCENT 8
+#define BLUSH 14
 
 #define PI 3.14159265
 #define TAU 6.28318531
@@ -158,3 +161,9 @@ float panoPx() { return F.pano.x * F.view.w; }
 // it gives (a new moon or a set one gives almost none).
 float moonUp() { return F.moonx.z; }
 float moonLight() { return F.moonx.z * mix(0.06, 1.0, F.moonx.x); }
+
+// The night sun (config `sun`): above the horizon (0..1), which is also its
+// light. Blush (the palette's constant: Renai's soft companion to the red)
+// where the moon is the red accent.
+float sunLight() { return F.sunx.x; }
+vec3 sunCol() { return pal(BLUSH); }

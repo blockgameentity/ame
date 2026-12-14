@@ -22,7 +22,21 @@ clock, so all monitors show the same instant.
   the desk, crosses the monitors and sets at the right end (facing the
   equator), its height scaled into the strip of sky. When it is down, or new,
   there is no road and the sea is lit by the stars. The location is the
-  config's, or the time zone's principal city from tzdata.
+  config's, or the time zone's principal city from tzdata. With
+  `moon = "always"`, while the real moon is down a stand-in with tonight's
+  phase rises at the left end, arcs to half the sky's height and sets at the
+  right end as the real one comes back; the two trade places only under the
+  sea, so the moon never jumps in sight.
+- **The night sun** (`sun = true`, off by default). The real sun, placed
+  like the moon, but the sky stays night: a flat disc in blush (the
+  palette's `constant`, Renai's soft companion to the red the moon wears)
+  with an inked ring and limb, in a corona engraved in hairlines (seventy-odd
+  rays of uneven length, thinning and fading outward, slowly breathing, the
+  whole turning about once in an hour and a half), a faint band on the
+  horizon beneath it and a blush road on the water. No phase and no craters,
+  so it never reads as the moon; it is drawn behind the moon. Only the brighter of the two casts the
+  crest shadows (one shadow ray a pixel, as before); while they are close a
+  fixed per-pixel pattern hands the shadows over without a pop.
 - **Glowing water.** Bioluminescent patches drift on the swell: a glow along
   their crests and slow sparks (they swell and fade, never blink; smaller
   than a pixel they dim instead of sparkling). Far crests in a patch are
@@ -80,7 +94,9 @@ ame ctl status                 JSON: outputs, fps, what is visible, intensity
 ame ctl calm [on|off|toggle]   fade the effects to almost nothing over 3 s
 ame ctl pause | resume | reload | quit
 ame render [--output NAME | --size WxH] [--t S] [--intensity 0..1] ...
-           [--rt on|off] [--audio B,M,H,BEAT] [--ripple X_MM,Y_MM,AGE_S]
+           [--rt on|off] [--gpu NAME|cpu] [--moon real|always] [--sun on|off]
+           [--audio B,M,H,BEAT]
+           [--ripple X_MM,Y_MM,AGE_S]
 ```
 
 ## Power
@@ -112,11 +128,14 @@ scale = 1.0           # scene resolution vs the output
 battery_scale = 0.5
 intensity = 0.8       # scales the schedule
 seed = 1
-gpu = "auto"          # or "discrete", "integrated", a name substring
+gpu = "auto"          # or "discrete", "integrated", a name substring; "cpu"
+                      # (llvmpipe) only when asked: never a silent fallback
 vulkan_drivers = ""   # loader ICD filter, e.g. "*radeon*" on a PRIME laptop
 ray_tracing = "auto"  # "on", "off"; auto: off on a machine with a battery
 music = true          # react to what the default output plays
 # location = [55.7, 12.6]   # for the moon; default: the time zone's city
+moon = "real"         # "always": a stand-in moon while the real one is down
+sun = false           # the real sun, drawn into the night (blush, hairline corona)
 
 [palette]             # bg, surface, surface_raised, overlay, border, ... accent
 accent = "#ff4d6d"
