@@ -2,7 +2,9 @@
 // "glslang"), optimises and validates them with spirv-opt/spirv-val when those
 // are on PATH. The binary embeds the result (src/gpu.rs, include_bytes!).
 // scene.frag is built twice: as is, and with NO_RT (no ray queries) as
-// scene_nort.frag.spv for GPUs and laptops that go without ray tracing.
+// scene_nort.frag.spv for GPUs and laptops that go without ray tracing, and
+// with ROSE_PASS as roses.frag.spv (the roses alive this frame, once a
+// frame) and FIELD_PASS as fields.frag.spv (slow fields at 1/8 resolution).
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn run(cmd: &mut Command) {
@@ -30,6 +32,11 @@ fn main() {
         let name = path.file_name().unwrap().to_str().unwrap().to_string();
         if name == "scene.frag" {
             jobs.push((path.clone(), "scene_nort.frag".into(), vec!["-DNO_RT"]));
+            jobs.push((path.clone(), "roses.frag".into(), vec!["-DNO_RT", "-DROSE_PASS"]));
+            jobs.push((path.clone(), "fields.frag".into(), vec!["-DNO_RT", "-DFIELD_PASS"]));
+        }
+        if name == "composite.frag" {
+            jobs.push((path.clone(), "composite_mrt.frag".into(), vec!["-DTRAIL_MRT"]));
         }
         jobs.push((path, name, vec![]));
     }

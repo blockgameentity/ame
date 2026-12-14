@@ -172,8 +172,12 @@ ame render --intensity 1 --frames 300 --every --out f.png
 Unix epoch (or small numbers), `--intensity` overrides the schedule,
 `--calm`, `--debug 1` (no warp), `--debug 2` (depth), `--quality 0..2`.
 
-Per frame and output: the TLAS is rebuilt, then fragment passes for the scene
+Per frame and output: the TLAS is rebuilt; two tiny passes work out what is
+the same for every pixel or changes over hundreds of them (the roses alive
+now, copied into a uniform block; the warp, hue-drift and snow-cluster noise
+at 1/8 resolution, filtered); then fragment passes for the scene
 (`shaders/scene.frag`, ray queries), its mip chain by blits (the halo
-source), a full-resolution trail feedback buffer (`trail.frag`), and the
+source), a full-resolution trail feedback buffer (`trail.frag`; written by the
+composite itself when it is the output's size), and the
 composite (`composite.frag`: halos, starburst, trails, hue drift, visual snow,
 vignette, limiter, dithered sRGB).

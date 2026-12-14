@@ -28,6 +28,9 @@ layout(std140, set = 0, binding = 0) uniform FrameU {
 layout(set = 0, binding = 3) uniform sampler2D sceneTex;
 layout(set = 0, binding = 4) uniform sampler2D trailPrev;
 layout(set = 0, binding = 5) uniform sampler2D trailTex;
+// The slow fields at 1/8 resolution (scene.frag FIELD_PASS): warp displacement
+// (desk mm), hue-drift noise, snow-cluster noise.
+layout(set = 0, binding = 7) uniform sampler2D fieldTex;
 
 // Palette slots.
 #define BG 0

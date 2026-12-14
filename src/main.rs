@@ -242,6 +242,7 @@ fn render(mut cfg: Config, args: &[String]) -> Result<()> {
     let start = std::time::Instant::now();
     let mut times = Vec::new();
     let mut last = std::time::Instant::now();
+    let mut pass_ms: Vec<[f64; 5]> = Vec::new();
     gpu.render_headless(
         vk::Extent2D { width: w, height: h },
         scale,
@@ -280,6 +281,7 @@ fn render(mut cfg: Config, args: &[String]) -> Result<()> {
             };
             write_png(&path, w, h, rgba)
         },
+        |i, p| if i >= warm { pass_ms.push(p) },
     )?;
     eprintln!("ame: {total} frames in {:.2}s", start.elapsed().as_secs_f64());
     if times.len() > 20 {
@@ -287,6 +289,15 @@ fn render(mut cfg: Config, args: &[String]) -> Result<()> {
         steady.sort_by(f64::total_cmp);
         eprintln!("ame: per frame (submit to fence, no readback): median {:.2} ms, p95 {:.2} ms",
             steady[steady.len() / 2] * 1e3, steady[steady.len() * 95 / 100] * 1e3);
+    }
+    if !pass_ms.is_empty() {
+        let med = |k: usize| {
+            let mut v: Vec<f64> = pass_ms.iter().map(|p| p[k]).collect();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let parts: Vec<String> = gpu::PASS_NAMES.iter().enumerate().map(|(k, n)| format!("{n} {:.3}", med(k))).collect();
+        eprintln!("ame: GPU ms (median): {}; sum {:.3}", parts.join(", "), (0..5).map(med).sum::<f64>());
     }
     Ok(())
 }
@@ -312,6 +323,9 @@ pub fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<
     let mut enc = png::Encoder::new(file, w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
+    // fdeflate: several times faster than the default on grainy frames (the
+    // snow barely compresses anyway), same pixels.
+    enc.set_compression(png::Compression::Fast);
     let mut wr = enc.write_header()?;
     wr.write_image_data(rgba)?;
     if w == 0 {

@@ -6,6 +6,21 @@
 
 layout(location = 0) in vec2 vuv;
 layout(location = 0) out vec4 outColor;
+#ifdef TRAIL_MRT
+// The trail pass folded in (same size as the output): this frame's trail,
+// worked out here as trail.frag would and written to the second target.
+layout(location = 1) out vec4 trailOut;
+
+vec3 trailNow(vec2 uv, vec3 now) {
+    vec3 bright = now * smoothstep(0.13, 0.2, lum(now));
+    vec3 prev = texture(trailPrev, uv).rgb;
+    float tau = mix(0.3 + 1.0 * I(), 0.06, F.knobs.x);
+    bool catchFrame = uint(F.time.z) % 3u == 0u;
+    float decay = catchFrame ? exp(-3.0 * F.time.y / tau) : 1.0;
+    if (catchFrame) prev = mix(prev, pal(ACCENT) * lum(prev) * 1.6, 1.0 - exp(-3.0 * F.time.y / 0.8));
+    return catchFrame ? max(prev * decay, bright) : prev * decay;
+}
+#endif
 
 // Safety limits (docs/ame.md): linear relative luminance.
 const float MAX_PIXEL_Y = 0.55;
@@ -29,6 +44,11 @@ void main() {
     bool raw = F.info.y == 1u;   // --debug 1 (info.z is the seed)
     vec2 desk = deskOf(uv * F.res.xy);
     vec3 c = textureLod(sceneTex, uv, 0.0).rgb;
+#ifdef TRAIL_MRT
+    vec3 trNew = trailNow(uv, c);
+    trailOut = vec4(trNew, 1.0);
+#endif
+    vec4 fld = textureLod(fieldTex, uv, 0.0);
 
     // Halos: the mip chain is a cheap wide blur of everything bright.
     vec3 bloom = vec3(0);
@@ -41,7 +61,11 @@ void main() {
 
     if (!raw) {
         // Trails: only what lingers beyond the present frame.
+#ifdef TRAIL_MRT
+        vec3 tr = trNew;
+#else
         vec3 tr = texture(trailTex, uv).rgb;
+#endif
         vec3 nowc = textureLod(sceneTex, uv, 0.0).rgb;
         vec3 nowb = nowc * smoothstep(0.13, 0.2, lum(nowc));
         // Not right beside the light that left them: a slowly moving rose
@@ -57,16 +81,22 @@ void main() {
         float r = length(d);
         float g = (0.3 + 0.4 * Iv) * (1.0 - calm) * moonLight();
         if (r > 1.0) {
-            float th = atan(d.y, d.x) + T() * 0.004;
-            float rays = pow(abs(cos(3.0 * th)), 90.0) * exp(-(r - 1.0) / 2.2);
-            c += pal(ACCENT) * rays * 0.04 * g;
+            // cos(3 th), th = atan(d) + T() * 0.004, by the triple angle (no
+            // atan, no cos). Under 0.9 its 90th power is below 8e-5: the ray adds
+            // under a hundredth of an 8-bit step there, so it is skipped.
+            float cs = d.x / r, sn = d.y / r, a = 3.0 * T() * 0.004;
+            float c3 = (4.0 * cs * cs - 3.0) * cs * cos(a) - (3.0 - 4.0 * sn * sn) * sn * sin(a);
+            if (abs(c3) > 0.9) {
+                float rays = pow(abs(c3), 90.0) * exp(-(r - 1.0) / 2.2);
+                c += pal(ACCENT) * rays * 0.04 * g;
+            }
         }
     }
 
     vec3 lab = toOklab(max(c, vec3(0)));
     if (!raw) {
         // Hue drift: mid-tones lean toward one palette accent after another.
-        float ph = mod(F.slow.z, 8.0) + 0.35 * snoise(vec3(desk / 400.0, F.slow.y * 0.3));
+        float ph = mod(F.slow.z, 8.0) + 0.35 * fld.z;
         ph = mod(ph + 8.0, 8.0);
         int k0 = int(floor(ph)) % 8, k1 = (k0 + 1) % 8;
         float h = mixAngle(anchorHue(k0), anchorHue(k1), smoothstep(0.0, 1.0, fract(ph)));
@@ -82,7 +112,7 @@ void main() {
         vec3 r1 = hashu(uvec3(fc, fr));
         vec3 r2 = hashu(uvec3(fc / 2u, fr * 7u + 3u));
         float n = mix(r1.x + r1.y - 1.0, r2.x + r2.y - 1.0, step(r1.z, 0.3));
-        float cluster = 0.8 + 0.4 * snoise(vec3(desk / 40.0, T() * 0.25));
+        float cluster = 0.8 + 0.4 * fld.w;
         float sigma = mix(0.032, 0.012, smoothstep(0.15, 0.6, L)) * F.knobs.y * cluster * (1.0 - 0.7 * calm) * (1.0 + 0.6 * F.audio.z);
         lab.x += n * sigma * 2.45;
         if (r2.z < 0.06) {

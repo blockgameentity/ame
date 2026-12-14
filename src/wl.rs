@@ -603,6 +603,7 @@ impl App {
                 rgba = data.to_vec();
                 Ok(())
             },
+            |_, _| {},
         )?;
         // Dimmed so the lock indicator reads over it.
         for px in rgba.chunks_exact_mut(4) {
@@ -980,7 +981,7 @@ fn ipc(s: &mut UnixStream, method: &str) -> Result<serde_json::Value> {
 fn covered_outputs(s: &mut UnixStream, tracker: &mut Tracker) -> Result<(Coverage, Vec<WinEvent>)> {
     let outputs = ipc(s, "window-rules/list-outputs")?;
     let views = ipc(s, "window-rules/list-views")?;
-    let locked = session_locked();
+    let locked = tracker.lock.locked();
     let events = if locked { Vec::new() } else { window_events(tracker, &outputs, &views, now_t()) };
     let mut out = Coverage::new();
     for o in outputs.as_array().into_iter().flatten() {
@@ -1060,6 +1061,7 @@ pub struct WinEvent {
 struct Tracker {
     started: bool,
     windows: std::collections::HashMap<u64, Tracked>,
+    lock: LockWatch,
 }
 
 struct Tracked {
@@ -1172,12 +1174,43 @@ fn merge_cells(open: &[bool], gx: usize, gy: usize) -> Vec<[usize; 4]> {
     done
 }
 
-/// swaylock (lock.sh) covers every output while it runs.
-fn session_locked() -> bool {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
-    dir.flatten().any(|e| {
-        std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim_end() == "swaylock")
-    })
+/// swaylock (lock.sh) covers every output while it runs. Finding it means
+/// reading every process's name (a few ms: most of what a poll costs), so
+/// while unlocked that scan runs every LOCK_SCAN (drawing a moment longer
+/// under a fresh lock costs nothing anyone sees); while locked only
+/// swaylock's own pid is read, so the wallpaper is back as soon as it exits.
+#[derive(Default)]
+struct LockWatch {
+    pid: Option<u32>,
+    scanned: Option<Instant>,
+}
+
+const LOCK_SCAN: Duration = Duration::from_millis(1500);
+
+impl LockWatch {
+    fn locked(&mut self) -> bool {
+        if let Some(pid) = self.pid {
+            if is_swaylock(pid) {
+                return true;
+            }
+            self.pid = None;
+        }
+        if self.scanned.is_some_and(|t| t.elapsed() < LOCK_SCAN) {
+            return false;
+        }
+        self.scanned = Some(Instant::now());
+        self.pid = session_lock_pid();
+        self.pid.is_some()
+    }
+}
+
+fn is_swaylock(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end() == "swaylock")
+}
+
+fn session_lock_pid() -> Option<u32> {
+    let dir = std::fs::read_dir("/proc").ok()?;
+    dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).find(|&p| is_swaylock(p))
 }
 
 // ---------------------------------------------------------------- handlers
@@ -1328,3 +1361,4 @@ mod tests {
         assert!(merge_cells(&[false; 12], 4, 3).is_empty());
     }
 }
+

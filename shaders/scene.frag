@@ -68,6 +68,25 @@ float seaH(vec2 x) {
     return h;
 }
 
+// Is q under the waves? The same answer as q.y < seaH(q.xz), cheaper: the
+// waves are summed largest first, and the sum stops as soon as the rest
+// (each at most its amplitude) cannot change the answer. All the tracer
+// asks.
+bool underSea(vec3 q) {
+    const float REST[GEO] = float[](0.385 + 1e-5, 0.215 + 1e-5, 0.105 + 1e-5, 0.04 + 1e-5, 0.0);
+    float d = length(q.xz);
+    float h = 0.0;
+    for (int i = 0; i < GEO; i++) {
+        vec4 w = GEOW[i];
+        float k = TAU / w.x;
+        vec2 dir = vec2(-sin(w.z), -cos(w.z));
+        float u = 0.5 + 0.5 * sin(k * dot(dir, q.xz) - waveOm(k) * T() + w.w);
+        h += w.y * geoFade(w.x, d) * (2.0 * pow(u, 1.8) - 1.0);
+        if (abs(q.y - h) > REST[i]) break;
+    }
+    return q.y < h;
+}
+
 // Height and slope (d/dx, d/dz).
 vec3 seaHG(vec2 x) {
     float d = length(x);
@@ -112,8 +131,9 @@ Ripple ripples(vec2 x, float fp, int i0) {
 // ---------------------------------------------------------- ray tracing
 #ifndef NO_RT
 // The first point inside tile i where the ray dips below the waves: march
-// the stretch of ray inside the box, then bisect.
-float marchTile(vec3 o, vec3 d, uint i, float tmin, float tmax) {
+// the stretch of ray inside the box, then bisect (`refine`; without it,
+// any positive answer only says that it does).
+float marchTile(vec3 o, vec3 d, uint i, float tmin, float tmax, bool refine) {
     vec3 inv = 1.0 / d;
     vec3 ta = (tile[2u * i].xyz - o) * inv, tb = (tile[2u * i + 1u].xyz - o) * inv;
     vec3 tn = min(ta, tb), tf = max(ta, tb);
@@ -122,18 +142,19 @@ float marchTile(vec3 o, vec3 d, uint i, float tmin, float tmax) {
     if (!(t0 < t1)) return -1.0;
     vec3 p = o + d * t0;
     // Already under water where it enters: the tile it came from has it.
-    if (p.y < seaH(p.xz)) return -1.0;
+    if (underSea(p)) return -1.0;
     const int N = 10;
     float dt = (t1 - t0) / float(N);
     float a = t0;
     for (int k = 1; k <= N; k++) {
         float b = t0 + dt * float(k);
         vec3 q = o + d * b;
-        if (q.y < seaH(q.xz)) {
+        if (underSea(q)) {
+            if (!refine) return b;
             for (int j = 0; j < 6; j++) {
                 float m = 0.5 * (a + b);
                 vec3 pm = o + d * m;
-                if (pm.y < seaH(pm.xz)) b = m; else a = m;
+                if (underSea(pm)) b = m; else a = m;
             }
             return b;
         }
@@ -152,7 +173,7 @@ float traceSea(vec3 ro, vec3 rd, float tmin, float tmax) {
         uint i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false)
                + rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
         float t = marchTile(rayQueryGetIntersectionObjectRayOriginEXT(rq, false),
-                            rayQueryGetIntersectionObjectRayDirectionEXT(rq, false), i, tmin, best);
+                            rayQueryGetIntersectionObjectRayDirectionEXT(rq, false), i, tmin, best, true);
         if (t > 0.0 && t < best) {
             best = t;
             rayQueryGenerateIntersectionEXT(rq, t);
@@ -162,20 +183,23 @@ float traceSea(vec3 ro, vec3 rd, float tmin, float tmax) {
     return rayQueryGetIntersectionTEXT(rq, true);
 }
 
-bool seaOccluded(vec3 ro, vec3 rd, float tmax) {
+// Does the ray meet the waves between tmin and tmax? (The same answer as
+// traceSea, without working out where: the first tile with a hit settles it.)
+bool seaHit(vec3 ro, vec3 rd, float tmin, float tmax) {
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                          0xFFu, ro, 0.0, rd, tmax);
+                          0xFFu, ro, tmin, rd, tmax);
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionAABBEXT) continue;
         uint i = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false)
                + rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
         float t = marchTile(rayQueryGetIntersectionObjectRayOriginEXT(rq, false),
-                            rayQueryGetIntersectionObjectRayDirectionEXT(rq, false), i, 0.0, tmax);
+                            rayQueryGetIntersectionObjectRayDirectionEXT(rq, false), i, tmin, tmax, false);
         if (t > 0.0) rayQueryGenerateIntersectionEXT(rq, t);
     }
     return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
 }
+bool seaOccluded(vec3 ro, vec3 rd, float tmax) { return seaHit(ro, rd, 0.0, tmax); }
 #else
 // Without ray tracing (laptops, NO_RT): march the heightfield along the ray
 // through the slab the waves can reach, then bisect. No BVH and no shadow or
@@ -193,17 +217,31 @@ float traceSea(vec3 ro, vec3 rd, float tmin, float tmax) {
         float u = float(k) / float(N);
         float b = mix(t0, t1, u * u);
         vec3 q = ro + rd * b;
-        if (q.y < seaH(q.xz)) {
+        if (underSea(q)) {
             for (int j = 0; j < 5; j++) {
                 float m = 0.5 * (a + b);
                 vec3 pm = ro + rd * m;
-                if (pm.y < seaH(pm.xz)) b = m; else a = m;
+                if (underSea(pm)) b = m; else a = m;
             }
             return b;
         }
         a = b;
     }
     return -1.0;
+}
+// Does the ray meet the waves between tmin and tmax? (traceSea without the
+// bisection: the same answer.)
+bool seaHit(vec3 ro, vec3 rd, float tmin, float tmax) {
+    if (rd.y > -1e-4) return false;
+    float t0 = max(tmin, (WAVE_TOP - ro.y) / rd.y);
+    float t1 = min(min(tmax, (-WAVE_TOP - ro.y) / rd.y), SEA_R);
+    if (!(t0 < t1)) return false;
+    const int N = 14;
+    for (int k = 1; k <= N; k++) {
+        float u = float(k) / float(N);
+        if (underSea(ro + rd * mix(t0, t1, u * u))) return true;
+    }
+    return false;
 }
 bool seaOccluded(vec3 ro, vec3 rd, float tmax) { return false; }
 #endif
@@ -529,7 +567,7 @@ bool overCrest(vec3 ro, vec2 P, float off, float opx, vec3 p, float t) {
     vec3 rd2 = dirOf(P + vec2(0.0, off * opx));
     float tFlat = rd2.y < -1e-5 ? (p.y - ro.y) / rd2.y : 1e7;
     float edge = min(max(tFlat, t) * 1.12 + 0.15, SEA_R * 1.5);
-    return traceSea(ro, rd2, t * 0.95, edge) < 0.0;
+    return !seaHit(ro, rd2, t * 0.95, edge);
 }
 
 // Ink just under a crest's silhouette, `d` pixels below it: a line about
@@ -644,6 +682,7 @@ struct Rose {
     vec2 w0;      // where it landed (sea xz)
     mat3 R;       // rose -> view (x right, y up, z toward the eye)
     mat3 Rm;      // the same seen in the water (from below)
+    vec2 wd;      // the warp's displacement at the rose (desk mm)
 };
 
 mat3 rotX(float a) { float c = cos(a), s = sin(a); return mat3(1, 0, 0, 0, c, s, 0, -s, c); }
@@ -751,14 +790,123 @@ Rose rose(int j) {
     float spin = mix(spinA, spinW, lt), pitch = mix(pitchA, pitchW, lt), roll = mix(rollA, rollW, lt);
     s.R = rotX(pitch) * rotZ(roll) * rotY(spin);
     s.Rm = rotX(-pitch) * rotZ(roll) * rotY(spin);
+    vec2 cd = deskOfPano(s.at);
+    s.wd = warp(cd, deskOfPano(panoOfDir(F.moon.xyz))) - cd;
     return s;
 }
 
 // Roses alive at once at most: ROSE_LIFE / ROSE_SLOT, rounded up, plus the
-// start jitter. (Each is worked out where it is used: the same for every
-// pixel, so it costs little; an array of them would spill to memory.)
+// start jitter. They are the same for every pixel, so a tiny pass works
+// them out once a frame (ROSE_PASS: this shader again, one texel per vec4
+// of a rose, one row per rose) and the scene fetches them.
 const int ROSES = 12;
+// Texels per rose: its state (10), then its petals seen directly and in the
+// water (petalFrame: 4 each).
+const int ROSE_W = 10 + 8 * 18;
 
+#ifdef ROSE_PASS
+vec4 roseTexel(Rose s, int k) {
+    switch (k) {
+    case 0: return vec4(s.on ? 1.0 : 0.0, s.age, s.sky);
+    case 1: return vec4(s.at, s.size, s.open);
+    case 2: return vec4(s.alpha, s.landed, s.dist, s.W.x);
+    case 3: return vec4(s.W.yz, s.w0);
+    case 4: return vec4(s.R[0], s.wd.x);
+    case 5: return vec4(s.R[1], s.wd.y);
+    case 6: return vec4(s.R[2], 0.0);
+    case 7: return vec4(s.Rm[0], 0.0);
+    case 8: return vec4(s.Rm[1], 0.0);
+    default: return vec4(s.Rm[2], 0.0);
+    }
+}
+#else
+// The roses pass's image, copied into a uniform block (gpu.rs): row j, texel k.
+layout(std430, set = 0, binding = 6) readonly buffer Roses { vec4 rv[]; };
+vec4 roseV(int k, int j) { return rv[j * ROSE_W + k]; }
+
+Rose roseAt(int j) {
+    Rose s;
+    vec4 v0 = roseV(0, j);
+    s.on = v0.x > 0.5;
+    if (!s.on) return s;
+    vec4 v1 = roseV(1, j), v2 = roseV(2, j);
+    vec4 v3 = roseV(3, j), v4 = roseV(4, j);
+    vec4 v5 = roseV(5, j), v6 = roseV(6, j);
+    s.age = v0.y; s.sky = v0.zw;
+    s.at = v1.xy; s.size = v1.z; s.open = v1.w;
+    s.alpha = v2.x; s.landed = v2.y; s.dist = v2.z;
+    s.W = vec3(v2.w, v3.xy); s.w0 = v3.zw;
+    s.R = mat3(v4.xyz, v5.xyz, v6.xyz);
+    s.wd = vec2(v4.w, v5.w);
+    return s;
+}
+
+// The mirrored orientation: fetched only where the reflection is drawn.
+mat3 roseRm(int j) {
+    return mat3(roseV(7, j).xyz, roseV(8, j).xyz,
+                roseV(9, j).xyz);
+}
+#endif
+
+// The petals (17 round the cup, then the leaf): ROSE_PASS works out each
+// one's plane for a rose turned by R, as rose3D needs it: depth t and the
+// in-plane s, w as affine functions of the view-plane position q, their
+// screen gradients, the half-axes, and the light on its face. A zero
+// half-axis marks a petal seen edge-on (skipped).
+const int PETALS = 18;
+#ifdef ROSE_PASS
+vec4 petalFrame(int n, mat3 R, float open, vec3 Lv, int comp) {
+    const int COUNT[4] = int[](5, 5, 4, 3);
+    const int FIRST[5] = int[](0, 5, 10, 14, 17);
+    const float PR[4] = float[](0.5, 0.42, 0.34, 0.26);
+    const float CD[4] = float[](0.36, 0.26, 0.16, 0.07);
+    const float BY[4] = float[](0.0, 0.07, 0.14, 0.2);
+    const float LEAN[4] = float[](1.2, 0.85, 0.52, 0.25);
+    int i = n < 5 ? 0 : n < 10 ? 1 : n < 14 ? 2 : n < 17 ? 3 : 4;
+    int j = n - FIRST[i];
+    vec3 c, tng, u;
+    float A, B;
+    if (i < 4) {
+        float phi = (float(j) + 0.5 * float(i)) * TAU / float(COUNT[i]) + 0.37 * float(i);
+        vec3 radial = vec3(cos(phi), 0.0, sin(phi));
+        tng = vec3(-sin(phi), 0.0, cos(phi));
+        float lean = LEAN[i] * mix(0.2, 1.0, open);
+        u = radial * sin(lean) + vec3(0, cos(lean), 0);
+        float pr = PR[i] * mix(0.6, 1.0, open);
+        c = radial * CD[i] * mix(0.35, 1.0, open) + vec3(0, BY[i], 0) + u * pr * 0.85;
+        A = pr * 1.05;
+        B = pr;
+    } else {
+        // The leaf, off the stem.
+        tng = normalize(vec3(0.3, 0.0, 1.0));
+        u = normalize(vec3(0.8, 0.5, -0.24));
+        c = vec3(0.05, -0.75, 0.04) + u * 0.32;
+        A = 0.13;
+        B = 0.34;
+    }
+    mat3 Rt = transpose(R);
+    vec3 dl = Rt * vec3(0, 0, -1), ez = -dl;
+    vec3 ex = Rt * vec3(1, 0, 0), ey = Rt * vec3(0, 1, 0);
+    vec3 np = cross(tng, u);
+    float dn = dot(dl, np);
+    if (abs(dn) < 1e-4) return vec4(0);
+    // The view ray at q starts at ol = q.x ex + q.y ey + 4 ez; it meets the
+    // petal's plane at t = dot(c - ol, np) / dn, at rel = ol + dl t - c.
+    vec3 T = vec3(dot(c, np) - 4.0 * dot(ez, np), -dot(ex, np), -dot(ey, np)) / dn;
+    vec3 S = vec3(4.0 * dot(ez, tng) - dot(c, tng), dot(ex, tng), dot(ey, tng)) + T * dot(dl, tng);
+    vec3 W = vec3(4.0 * dot(ez, u) - dot(c, u), dot(ex, u), dot(ey, u)) + T * dot(dl, u);
+    vec3 Px = ex - dl * dot(ex, np) / dn, Py = ey - dl * dot(ey, np) / dn;
+    vec3 nf = dn < 0.0 ? np : -np;
+    switch (comp) {
+    case 0: return vec4(T, A);
+    case 1: return vec4(S, B);
+    case 2: return vec4(W, dot(nf, Rt * Lv));
+    default: return vec4(dot(Px, tng), dot(Px, u), dot(Py, tng), dot(Py, u));
+    }
+}
+#endif
+
+#ifndef ROSE_PASS
 // The rose as an object: petals are discs in their own planes round a cup
 // (outer ones splayed, inner ones upright), a closed heart, and while it is
 // in the air a stem and a leaf. For each pixel the view ray (orthographic:
@@ -769,7 +917,7 @@ const int ROSES = 12;
 // `q`: view-plane position in rose units, `px`: rose units per pixel.
 // Returns colour and cover; `zv` is the nearest hit's view depth (toward
 // the eye, rose units).
-vec4 rose3D(vec2 q, mat3 R, float open, float px, float stem, vec3 Lv, out float zv) {
+vec4 rose3D(vec2 q, int base, mat3 R, float open, float px, float stem, vec3 Lv, out float zv) {
     zv = -1e3;
     if (length(q) > 3.2) return vec4(0);
     mat3 Rt = transpose(R);
@@ -783,72 +931,45 @@ vec4 rose3D(vec2 q, mat3 R, float open, float px, float stem, vec3 Lv, out float
 
     float t1 = 1e9, t2 = 1e9, a1 = 0.0, a2 = 0.0, e1 = 1e3;
     vec3 c1 = vec3(0), c2 = vec3(0);
-    const int COUNT[4] = int[](5, 5, 4, 3);
-    const float PR[4] = float[](0.5, 0.42, 0.34, 0.26);
-    const float CD[4] = float[](0.36, 0.26, 0.16, 0.07);
-    const float BY[4] = float[](0.0, 0.07, 0.14, 0.2);
-    const float LEAN[4] = float[](1.2, 0.85, 0.52, 0.25);
-    for (int i = 0; i < 5; i++) {
-        int n = i < 4 ? COUNT[i] : (stem > 0.0 ? 1 : 0);
-        for (int j = 0; j < n; j++) {
-            vec3 c, tng, u;
-            float A, B;
-            if (i < 4) {
-                float phi = (float(j) + 0.5 * float(i)) * TAU / float(n) + 0.37 * float(i);
-                vec3 radial = vec3(cos(phi), 0.0, sin(phi));
-                tng = vec3(-sin(phi), 0.0, cos(phi));
-                float lean = LEAN[i] * mix(0.2, 1.0, open);
-                u = radial * sin(lean) + vec3(0, cos(lean), 0);
-                float pr = PR[i] * mix(0.6, 1.0, open);
-                c = radial * CD[i] * mix(0.35, 1.0, open) + vec3(0, BY[i], 0) + u * pr * 0.85;
-                A = pr * 1.05;
-                B = pr;
-            } else {
-                // The leaf, off the stem.
-                tng = normalize(vec3(0.3, 0.0, 1.0));
-                u = normalize(vec3(0.8, 0.5, -0.24));
-                c = vec3(0.05, -0.75, 0.04) + u * 0.32;
-                A = 0.13;
-                B = 0.34;
-            }
-            vec3 np = cross(tng, u);
-            float dn = dot(dl, np);
-            if (abs(dn) < 1e-4) continue;
-            float t = dot(c - ol, np) / dn;
-            vec3 rel = ol + dl * t - c;
-            float s = dot(rel, tng), w = dot(rel, u);
-            // The lip comes to a soft point.
-            float Bt = B * (1.0 + 0.12 * smoothstep(0.2, 1.0, w / B) * max(1.0 - abs(s) / A, 0.0));
-            float f = length(vec2(s / A, w / Bt));
-            vec3 Px = ex - dl * dot(ex, np) / dn, Py = ey - dl * dot(ey, np) / dn;
-            vec2 gf = vec2(s / (A * A), w / (Bt * Bt)) / max(f, 1e-4);
-            vec2 gs = vec2(gf.x * dot(Px, tng) + gf.y * dot(Px, u), gf.x * dot(Py, tng) + gf.y * dot(Py, u));
-            float gpx = max(length(gs) * px, 1e-5);
-            float edge = (1.0 - f) / gpx;
-            if (edge < -1.5) continue;
-            float cov = clamp(edge + 0.5, 0.0, 1.0);
-            vec3 nf = dn < 0.0 ? np : -np;
-            float ndl = dot(nf, Ll);
-            vec3 col;
-            if (i < 4) {
-                float layer = pow(0.82, float(i));
-                col = mix(acc * 0.42, acc * 0.82, smoothstep(0.02, 0.1, ndl)) * layer;
-                // Lit from behind: the petal glows toward its lip.
-                col += acc * 0.4 * smoothstep(0.05, 0.35, -ndl) * smoothstep(0.45, 1.0, f);
-                // The rolled lip: a light stroke just inside the top edge.
-                float lip = (0.86 - f) / gpx;
-                col = mix(col, mix(acc, pal(FG), 0.5) * 0.9,
-                          line(abs(lip), 0.7) * smoothstep(0.25, 0.7, w / Bt) * finer * 0.8);
-            } else {
-                col = mix(pal(SURFACE), pal(RAISED), smoothstep(0.0, 0.1, ndl));
-                col = mix(col, pal(MUTED) * 0.6, line(abs(s) / (gpx * A), 0.5) * step(0.0, w) * finer);
-            }
-            if (t < t1) {
-                t2 = t1; c2 = c1; a2 = a1;
-                t1 = t; c1 = col; a1 = cov; e1 = edge;
-            } else if (t < t2) {
-                t2 = t; c2 = col; a2 = cov;
-            }
+    // Each petal's plane is worked out once a frame (petalFrame): its depth
+    // and in-plane coordinates are affine in q, the rest is constant.
+    for (int n = 0; n < PETALS; n++) {
+        if (n == PETALS - 1 && stem <= 0.0) break;
+        int at = base + 4 * n;
+        vec4 pa = rv[at], pb = rv[at + 1], pc = rv[at + 2], pg = rv[at + 3];
+        float A = pa.w, B = pb.w, ndl = pc.w;
+        if (A == 0.0) continue;
+        int i = n < 5 ? 0 : n < 10 ? 1 : n < 14 ? 2 : n < 17 ? 3 : 4;
+        float t = pa.x + pa.y * q.x + pa.z * q.y;
+        float s = pb.x + pb.y * q.x + pb.z * q.y, w = pc.x + pc.y * q.x + pc.z * q.y;
+        // The lip comes to a soft point.
+        float Bt = B * (1.0 + 0.12 * smoothstep(0.2, 1.0, w / B) * max(1.0 - abs(s) / A, 0.0));
+        float f = length(vec2(s / A, w / Bt));
+        vec2 gf = vec2(s / (A * A), w / (Bt * Bt)) / max(f, 1e-4);
+        vec2 gs = vec2(gf.x * pg.x + gf.y * pg.y, gf.x * pg.z + gf.y * pg.w);
+        float gpx = max(length(gs) * px, 1e-5);
+        float edge = (1.0 - f) / gpx;
+        if (edge < -1.5) continue;
+        float cov = clamp(edge + 0.5, 0.0, 1.0);
+        vec3 col;
+        if (i < 4) {
+            float layer = pow(0.82, float(i));
+            col = mix(acc * 0.42, acc * 0.82, smoothstep(0.02, 0.1, ndl)) * layer;
+            // Lit from behind: the petal glows toward its lip.
+            col += acc * 0.4 * smoothstep(0.05, 0.35, -ndl) * smoothstep(0.45, 1.0, f);
+            // The rolled lip: a light stroke just inside the top edge.
+            float lip = (0.86 - f) / gpx;
+            col = mix(col, mix(acc, pal(FG), 0.5) * 0.9,
+                      line(abs(lip), 0.7) * smoothstep(0.25, 0.7, w / Bt) * finer * 0.8);
+        } else {
+            col = mix(pal(SURFACE), pal(RAISED), smoothstep(0.0, 0.1, ndl));
+            col = mix(col, pal(MUTED) * 0.6, line(abs(s) / (gpx * A), 0.5) * step(0.0, w) * finer);
+        }
+        if (t < t1) {
+            t2 = t1; c2 = c1; a2 = a1;
+            t1 = t; c1 = col; a1 = cov; e1 = edge;
+        } else if (t < t2) {
+            t2 = t; c2 = col; a2 = cov;
         }
     }
     // The heart: a closed bud with a spiral seam.
@@ -898,6 +1019,7 @@ vec4 rose3D(vec2 q, mat3 R, float open, float px, float stem, vec3 Lv, out float
     zv = 4.0 - t1;
     return vec4(col, alpha);
 }
+#endif
 
 // The light as seen from the rose, in view space: mostly behind it. The
 // moon's, or the sun's where that is the brighter (moving smoothly between).
@@ -908,12 +1030,13 @@ vec3 roseLight(vec2 at) {
     return normalize(vec3(sin(dy), 0.3 + (m.y - at.y), -cos(dy)));
 }
 
+#ifndef ROSE_PASS
 // `deskRaw`: this pixel before the warp. The warp moves each rose as a
 // whole (by its displacement at the rose) instead of shearing it.
 vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, float depth, bool onSea, vec3 hp) {
     vec3 ro = vec3(0.0, F.pano.w, 0.0);
     for (int j = 0; j < ROSES; j++) {
-        Rose s = rose(j);
+        Rose s = roseAt(j);
         if (!s.on) continue;
         // Most pixels are nowhere near this rose (with its sparkles and
         // reflection), its star or its rings: skip them early. `slack`
@@ -927,8 +1050,7 @@ vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, fl
             bool rings = onSea && s.landed > 0.0 && length(hp.xz - s.W.xz) < 2.2;
             if (!(body || star || rings)) continue;
         }
-        vec2 cd = deskOfPano(s.at);
-        vec2 P = raw ? panoOf(deskRaw) : panoOf(deskRaw + warp(cd, moonDesk) - cd);
+        vec2 P = raw ? panoOf(deskRaw) : panoOf(deskRaw + s.wd);
 
         // The star it was: brightens, turns pink, gives way to the bloom.
         float sb = smoothstep(0.0, 2.5, s.age) * (1.0 - smoothstep(4.0, 6.5, s.age));
@@ -980,7 +1102,7 @@ vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, fl
             float dn = -q.y;
             vec2 qm = vec2(q.x + 0.09 * dn * sin(dn * 7.0 - T() * 1.7 + float(j)), dn * 1.08);
             float zm;
-            vec4 m = rose3D(qm, s.Rm, s.open, opx / s.size, 0.0, roseLight(s.at), zm);
+            vec4 m = rose3D(qm, ROSE_W * j + 10 + 4 * PETALS, roseRm(j), s.open, opx / s.size, 0.0, roseLight(s.at), zm);
             float band = 0.65 + 0.35 * sin(dn * 16.0 - T() * 1.3 + float(j) * 2.0);
             float a = m.a * band * 0.5 * exp(-dn * 0.9) * s.landed * s.alpha;
             // Hidden by a crest in front of the rose, like the rose.
@@ -988,7 +1110,7 @@ vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, fl
             c = mix(c, m.rgb * 0.75, a);
         }
         float zv;
-        vec4 rh = rose3D(q, s.R, s.open, opx / s.size, 1.0 - s.landed, roseLight(s.at), zv);
+        vec4 rh = rose3D(q, ROSE_W * j + 10, s.R, s.open, opx / s.size, 1.0 - s.landed, roseLight(s.at), zv);
         float a = rh.a * s.alpha;
         // Afloat: what is under the actual surface is hidden (in the world,
         // over about a pixel, so the waterline is clean and steady), and so
@@ -1021,6 +1143,7 @@ vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, fl
     }
     return c;
 }
+#endif
 
 // Crest lines further out, where the ray-traced ink fades: dashes along the
 // crests of the two long swells, in perspective on the water, until crests
@@ -1090,6 +1213,26 @@ vec3 windowRipples(vec3 c, vec3 hp, vec3 ro, float opx) {
 }
 
 // ------------------------------------------------------------------ main
+#ifdef ROSE_PASS
+void main() {
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    Rose s = rose(at.y);
+    if (at.x < 10) { outColor = roseTexel(s, at.x); return; }
+    if (!s.on) { outColor = vec4(0); return; }
+    int k = at.x - 10, o = k / (4 * PETALS);
+    outColor = petalFrame((k % (4 * PETALS)) / 4, o == 0 ? s.R : s.Rm, s.open, roseLight(s.at), k % 4);
+}
+#elif defined(FIELD_PASS)
+// The slow fields, one texel per 8x8 output pixels (they change over
+// hundreds): the warp's displacement (desk mm), and the composite's hue
+// drift and snow-cluster noise. The passes that use them filter bilinearly.
+void main() {
+    vec2 desk = deskOf(vuv * F.res.xy);
+    vec2 md = deskOfPano(panoOfDir(F.moon.xyz));
+    outColor = vec4(warp(desk, md) - desk, snoise(vec3(desk / 400.0, F.slow.y * 0.3)),
+                    snoise(vec3(desk / 40.0, T() * 0.25)));
+}
+#else
 void main() {
     vec2 outPx = gl_FragCoord.xy * F.res.xy * F.sres.zw;
     vec2 desk = deskOf(outPx);
@@ -1097,7 +1240,7 @@ void main() {
     vec2 moonDesk = deskOfPano(panoOfDir(L));
     bool raw = F.info.y == 1u;
     vec2 deskRaw = desk;
-    if (!raw) desk = warp(desk, moonDesk);
+    if (!raw) desk += textureLod(fieldTex, gl_FragCoord.xy * F.sres.zw, 0.0).xy;
     vec2 P = panoOf(desk);
     vec3 rd = dirOf(P);
     vec3 ro = vec3(0.0, F.pano.w, 0.0);
@@ -1137,3 +1280,4 @@ void main() {
     if (F.info.y == 2u) c = vec3(min(depth, 1e4) / 300.0);
     outColor = vec4(max(c, vec3(0)), 1.0);
 }
+#endif

@@ -1,6 +1,10 @@
 //! Vulkan core: one device, shared pipelines, and per-output render targets.
 //!
 //! Each frame runs these fragment passes (full-screen triangles):
+//!   roses      the roses alive this frame (scene.frag ROSE_PASS), 10x12
+//!              texels, copied into a uniform block the scene reads
+//!   fields     slow fields at 1/8 resolution (scene.frag FIELD_PASS): the
+//!              warp, the composite's hue drift and snow clusters
 //!   scene      the line-art scene and its HPPD distortions, drawn whole
 //!              every frame with hardware ray queries against the sea
 //!              (rt.rs: a BLAS of sea tiles, a TLAS per target rebuilt
@@ -8,7 +12,8 @@
 //!              built with blits (the halo/bloom source). Without ray
 //!              tracing (laptops) the same shader built with NO_RT marches
 //!              the heightfield directly: no extensions, no BVH.
-//!   trail      full-resolution feedback buffer: tracers
+//!   trail      full-resolution feedback buffer: tracers (folded into the
+//!              composite as a second target when both are the same size)
 //!   composite  halos, the moon's faint starburst, trails, hue drift, visual snow, safety
 //!              limiter, dither, sRGB encode -> the swapchain or headless image
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,6 +24,15 @@ use crate::scene::FrameUniform;
 
 const SCENE_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const TRAIL_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+/// The roses alive this frame, worked out once (shaders/scene.frag ROSE_PASS):
+/// one row per rose: its state (10 vec4s), then its petals seen directly and
+/// in the water (4 each, shaders/scene.frag petalFrame).
+const ROSE_FORMAT: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
+const ROSE_EXTENT: vk::Extent2D = vk::Extent2D { width: 10 + 8 * 18, height: 12 };
+/// Slow fields (warp, hue drift, snow clusters), one texel per FIELD_CELL²
+/// output pixels (shaders/scene.frag FIELD_PASS).
+const FIELD_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+const FIELD_CELL: u32 = 8;
 /// What the scene pass needs from a device besides Vulkan 1.4.
 const RT_EXTENSIONS: [&CStr; 3] = [
     ash::khr::acceleration_structure::NAME,
@@ -47,10 +61,14 @@ pub struct Gpu {
     sampler: vk::Sampler,
     scene_pipe: vk::Pipeline,
     trail_pipe: vk::Pipeline,
-    composite: Vec<(vk::Format, vk::Pipeline)>,
+    rose_pipe: vk::Pipeline,
+    field_pipe: vk::Pipeline,
+    composite: Vec<(vk::Format, bool, vk::Pipeline)>,
     as_fn: Option<ash::khr::acceleration_structure::Device>,
     /// Ray-traced waves (else the NO_RT scene shader).
     pub rt: bool,
+    /// Nanoseconds per timestamp tick.
+    ts_period: f64,
     pub(crate) scratch_align: u64,
     pub(crate) world: Option<crate::rt::World>,
 }
@@ -78,6 +96,10 @@ pub struct Image {
 /// result goes (swapchain image or headless image).
 pub struct Target {
     pub scene: Image,
+    pub roses: Image,
+    /// The same, copied where a uniform block reads it.
+    rose_buf: Buffer,
+    pub fields: Image,
     pub trails: [Image; 2],
     ubo: Buffer,
     tlas: Option<crate::rt::Tlas>,
@@ -86,7 +108,13 @@ pub struct Target {
     pub fence: vk::Fence,
     pub frame: u64,
     fresh: bool,
+    /// GPU timestamps around each pass (PASS_NAMES).
+    queries: vk::QueryPool,
 }
+
+/// Passes timed per frame (timestamps before the first and after each).
+pub const PASS_NAMES: [&str; 5] = ["tlas+pre", "scene", "mips", "trail", "composite"];
+const QUERIES: u32 = PASS_NAMES.len() as u32 + 1;
 
 impl Gpu {
     /// `want` filters adapters by name substring (case-insensitive), "discrete",
@@ -242,6 +270,7 @@ impl Gpu {
         .context("creating the Vulkan device")?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let mem = unsafe { instance.get_physical_device_memory_properties(pdev) };
+        let ts_period = unsafe { instance.get_physical_device_properties(pdev) }.limits.timestamp_period as f64;
 
         let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         if rt {
@@ -253,7 +282,7 @@ impl Gpu {
 
         // Without ray tracing there is no BVH: bindings 1 (tiles) and 2 (TLAS)
         // do not exist (the NO_RT shader declares neither).
-        let bindings: Vec<_> = (0..6)
+        let bindings: Vec<_> = (0..8)
             .filter(|&b| rt || !matches!(b, 1 | 2))
             .map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
@@ -262,7 +291,7 @@ impl Gpu {
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT)
                     .descriptor_type(match b {
                         0 => vk::DescriptorType::UNIFORM_BUFFER,
-                        1 => vk::DescriptorType::STORAGE_BUFFER,
+                        1 | 6 => vk::DescriptorType::STORAGE_BUFFER,
                         2 => vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
                         _ => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                     })
@@ -310,15 +339,20 @@ impl Gpu {
             sampler,
             scene_pipe: vk::Pipeline::null(),
             trail_pipe: vk::Pipeline::null(),
+            rose_pipe: vk::Pipeline::null(),
+            field_pipe: vk::Pipeline::null(),
             composite: Vec::new(),
             as_fn,
             rt,
+            ts_period,
             scratch_align,
             world: None,
         };
         let scene = if rt { &spv!("scene.frag")[..] } else { &spv!("scene_nort.frag")[..] };
         gpu.scene_pipe = gpu.pipeline(scene, &[SCENE_FORMAT])?;
         gpu.trail_pipe = gpu.pipeline(spv!("trail.frag"), &[TRAIL_FORMAT])?;
+        gpu.rose_pipe = gpu.pipeline(spv!("roses.frag"), &[ROSE_FORMAT])?;
+        gpu.field_pipe = gpu.pipeline(spv!("fields.frag"), &[FIELD_FORMAT])?;
         Ok(gpu)
     }
 
@@ -354,10 +388,17 @@ impl Gpu {
             } else {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL
             };
+            // What the CPU reads back (frames for PNGs) wants cached memory:
+            // reading write-combined memory crawls (seconds for one frame).
+            let ty = match host && usage.contains(vk::BufferUsageFlags::TRANSFER_DST) {
+                true => self.memory_type(req.memory_type_bits, flags | vk::MemoryPropertyFlags::HOST_CACHED)
+                    .or_else(|_| self.memory_type(req.memory_type_bits, flags))?,
+                false => self.memory_type(req.memory_type_bits, flags)?,
+            };
             let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let mut info = vk::MemoryAllocateInfo::default()
                 .allocation_size(req.size)
-                .memory_type_index(self.memory_type(req.memory_type_bits, flags)?);
+                .memory_type_index(ty);
             if want_address {
                 info = info.push(&mut alloc_flags);
             }
@@ -502,12 +543,18 @@ impl Gpu {
         Ok(pipe)
     }
 
-    fn composite_pipe(&mut self, format: vk::Format) -> Result<vk::Pipeline> {
-        if let Some((_, p)) = self.composite.iter().find(|(f, _)| *f == format) {
+    /// The composite for `format`; `mrt`: it also writes the trail (second
+    /// attachment) in place of the trail pass.
+    fn composite_pipe(&mut self, format: vk::Format, mrt: bool) -> Result<vk::Pipeline> {
+        if let Some((_, _, p)) = self.composite.iter().find(|(f, m, _)| *f == format && *m == mrt) {
             return Ok(*p);
         }
-        let p = self.pipeline(spv!("composite.frag"), &[format])?;
-        self.composite.push((format, p));
+        let p = if mrt {
+            self.pipeline(spv!("composite_mrt.frag"), &[format, TRAIL_FORMAT])?
+        } else {
+            self.pipeline(spv!("composite.frag"), &[format])?
+        };
+        self.composite.push((format, mrt, p));
         Ok(p)
     }
 
@@ -538,6 +585,12 @@ impl Gpu {
             self.image(te, TRAIL_FORMAT, 1, tu)?,
             self.image(te, TRAIL_FORMAT, 1, tu)?,
         ];
+        let roses = self.image(ROSE_EXTENT, ROSE_FORMAT, 1,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)?;
+        let rose_buf = self.buffer((ROSE_EXTENT.width * ROSE_EXTENT.height * 16) as u64,
+            vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+        let fe = vk::Extent2D { width: extent.width.div_ceil(FIELD_CELL), height: extent.height.div_ceil(FIELD_CELL) };
+        let fields = self.image(fe, FIELD_FORMAT, 1, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)?;
         let ubo = self.host_buffer(
             std::mem::size_of::<FrameUniform>() as u64,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
@@ -560,7 +613,15 @@ impl Gpu {
                 &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
                 None,
             )?;
+            let queries = self.device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(QUERIES),
+                None,
+            )?;
             Ok(Target {
+                queries,
+                roses,
+                rose_buf,
+                fields,
                 scene,
                 trails,
                 ubo,
@@ -578,6 +639,7 @@ impl Gpu {
         unsafe {
             let _ = self.device.wait_for_fences(&[t.fence], true, u64::MAX);
             self.device.destroy_fence(t.fence, None);
+            self.device.destroy_query_pool(t.queries, None);
             self.device.destroy_command_pool(t.cmd_pool, None);
         }
         self.destroy_buffer(&t.ubo);
@@ -585,6 +647,9 @@ impl Gpu {
             tl.destroy(self);
         }
         self.destroy_image(&t.scene);
+        self.destroy_image(&t.roses);
+        self.destroy_buffer(&t.rose_buf);
+        self.destroy_image(&t.fields);
         for i in &t.trails {
             self.destroy_image(i);
         }
@@ -611,7 +676,9 @@ impl Gpu {
         out_extent: vk::Extent2D,
         out_final: vk::ImageLayout,
     ) -> Result<()> {
-        let composite = self.composite_pipe(out_format)?;
+        // Trail and output the same size: the composite writes the trail too.
+        let mrt = t.trails[0].extent == out_extent;
+        let composite = self.composite_pipe(out_format, mrt)?;
         let d = &self.device;
         unsafe {
             d.wait_for_fences(&[t.fence], true, u64::MAX)?;
@@ -628,6 +695,9 @@ impl Gpu {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
+            d.cmd_reset_query_pool(cmd, t.queries, 0, QUERIES);
+            let stamp = |q: u32| d.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, t.queries, q);
+            stamp(0);
             let parity = (t.frame % 2) as usize;
             let set = Bindings {
                 ubo: t.ubo.buffer,
@@ -635,6 +705,8 @@ impl Gpu {
                 scene: t.scene.view,
                 prev: t.trails[1 - parity].view,
                 cur: t.trails[parity].view,
+                roses: (t.rose_buf.buffer, t.rose_buf.size),
+                fields: t.fields.view,
                 tlas: t.tlas.as_ref().map(|tl| tl.handle()),
                 prims: if self.rt {
                     Some(self.world.as_ref().map(|w| (w.prims.buffer, w.prims.size)).context("no world uploaded")?)
@@ -645,6 +717,48 @@ impl Gpu {
             if let Some(tl) = &t.tlas {
                 tl.build(self, cmd, angles);
             }
+            // 0. Once a frame, not per pixel: the roses alive now, and the slow
+            // fields at 1/8 resolution.
+            for (img, pipe) in [(&t.roses, self.rose_pipe), (&t.fields, self.field_pipe)] {
+                barrier(d, cmd, img.image, range(0, 1), vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    (vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COPY, vk::AccessFlags2::SHADER_SAMPLED_READ),
+                    (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE));
+                self.pass(cmd, pipe, &set, img.view, img.extent);
+                barrier(d, cmd, img.image, range(0, 1), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+                    (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ));
+            }
+            // Every pixel reads the same roses: from a uniform block that is a
+            // scalar load, where a texel fetch costs every lane.
+            barrier(d, cmd, t.roses.image, range(0, 1), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::NONE),
+                (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_READ));
+            d.cmd_copy_image_to_buffer(cmd, t.roses.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, t.rose_buf.buffer,
+                &[vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D::default(),
+                    image_extent: vk::Extent3D { width: ROSE_EXTENT.width, height: ROSE_EXTENT.height, depth: 1 },
+                }]);
+            let bb = [vk::BufferMemoryBarrier2::default()
+                .buffer(t.rose_buf.buffer)
+                .size(vk::WHOLE_SIZE)
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().buffer_memory_barriers(&bb));
+            stamp(1);
 
             // Only part of the output visible (scene pass culling): ray-trace
             // that box and keep last frame's pixels elsewhere, hidden anyway.
@@ -692,7 +806,8 @@ impl Gpu {
                     (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::NONE),
                     (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::NONE));
             }
-            self.pass_area(cmd, self.scene_pipe, &set, t.scene.mip_views[0], se, areas.as_deref());
+            self.pass_area(cmd, self.scene_pipe, &set, &[t.scene.mip_views[0]], se, areas.as_deref());
+            stamp(2);
 
             // 2. Mip chain by blits: the halo source.
             barrier(d, cmd, t.scene.image, range(0, 1), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
@@ -732,24 +847,35 @@ impl Gpu {
                 (vk::PipelineStageFlags2::BLIT, vk::AccessFlags2::TRANSFER_WRITE | vk::AccessFlags2::TRANSFER_READ),
                 (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ));
 
+            stamp(3);
             // 3. Trail feedback: trails[parity] from trails[1 - parity] + scene.
             let tr = &t.trails[parity];
             barrier(d, cmd, tr.image, range(0, 1), vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ),
                 (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE));
-            self.pass(cmd, self.trail_pipe, &set, tr.view, tr.extent);
-            barrier(d, cmd, tr.image, range(0, 1), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            let trail_done = |d: &ash::Device| barrier(d, cmd, tr.image, range(0, 1), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
                 (vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_SAMPLED_READ));
+            if !mrt {
+                self.pass(cmd, self.trail_pipe, &set, tr.view, tr.extent);
+                trail_done(d);
+            }
+            stamp(4);
 
             // 4. Composite into the output image.
             barrier(d, cmd, out, range(0, 1), vk::ImageLayout::UNDEFINED,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::NONE),
                 (vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT, vk::AccessFlags2::COLOR_ATTACHMENT_WRITE));
-            self.pass(cmd, composite, &set, out_view, out_extent);
+            if mrt {
+                self.pass_area(cmd, composite, &set, &[out_view, tr.view], out_extent, None);
+                trail_done(d);
+            } else {
+                self.pass(cmd, composite, &set, out_view, out_extent);
+            }
+            stamp(5);
             let (dst_stage, dst_access) = if out_final == vk::ImageLayout::TRANSFER_SRC_OPTIMAL {
                 (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_READ)
             } else {
@@ -765,18 +891,18 @@ impl Gpu {
 
     /// One full-screen draw into `view`.
     fn pass(&self, cmd: vk::CommandBuffer, pipe: vk::Pipeline, set: &Bindings, view: vk::ImageView, e: vk::Extent2D) {
-        self.pass_area(cmd, pipe, set, view, e, None);
+        self.pass_area(cmd, pipe, set, &[view], e, None);
     }
 
     /// The same, limited to `areas` when given: one draw per rectangle, and
     /// pixels outside them keep their contents (load), so only they cost.
-    fn pass_area(&self, cmd: vk::CommandBuffer, pipe: vk::Pipeline, set: &Bindings, view: vk::ImageView, e: vk::Extent2D, areas: Option<&[vk::Rect2D]>) {
+    fn pass_area(&self, cmd: vk::CommandBuffer, pipe: vk::Pipeline, set: &Bindings, views: &[vk::ImageView], e: vk::Extent2D, areas: Option<&[vk::Rect2D]>) {
         let d = &self.device;
-        let att = [vk::RenderingAttachmentInfo::default()
+        let att: Vec<_> = views.iter().map(|&view| vk::RenderingAttachmentInfo::default()
             .image_view(view)
             .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(if areas.is_some() { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::DONT_CARE })
-            .store_op(vk::AttachmentStoreOp::STORE)];
+            .store_op(vk::AttachmentStoreOp::STORE)).collect();
         let full = [vk::Rect2D { offset: vk::Offset2D::default(), extent: e }];
         let areas = areas.unwrap_or(&full);
         let area = areas.iter().fold(None::<(i32, i32, i32, i32)>, |b, r| {
@@ -820,7 +946,8 @@ impl Gpu {
                 image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             }]
         };
-        let (scene, prev, cur) = (img(b.scene), img(b.prev), img(b.cur));
+        let (scene, prev, cur, fields) = (img(b.scene), img(b.prev), img(b.cur), img(b.fields));
+        let roses = [vk::DescriptorBufferInfo { buffer: b.roses.0, offset: 0, range: b.roses.1 }];
         let prims = b.prims.map(|p| [vk::DescriptorBufferInfo { buffer: p.0, offset: 0, range: p.1 }]);
         let tlas = b.tlas.map(|t| [t]);
         let mut as_write = tlas.as_ref().map(|t| vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(t));
@@ -830,6 +957,8 @@ impl Gpu {
             w(3).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&scene),
             w(4).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&prev),
             w(5).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&cur),
+            w(6).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&roses),
+            w(7).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&fields),
         ];
         if let (Some(prims), Some(as_write)) = (&prims, &mut as_write) {
             writes.push(w(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(prims));
@@ -842,6 +971,16 @@ impl Gpu {
         unsafe {
             self.device.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &writes);
         }
+    }
+
+    /// GPU milliseconds of each pass (PASS_NAMES) of the target's last
+    /// finished frame.
+    pub fn pass_times(&self, t: &Target) -> Option<[f64; 5]> {
+        let mut ts = [0u64; QUERIES as usize];
+        unsafe {
+            self.device.get_query_pool_results(t.queries, 0, &mut ts, vk::QueryResultFlags::TYPE_64).ok()?;
+        }
+        Some(std::array::from_fn(|i| ts[i + 1].wrapping_sub(ts[i]) as f64 * self.ts_period * 1e-6))
     }
 
     /// Submits `t.cmd`, signalling the target's fence.
@@ -881,6 +1020,7 @@ impl Gpu {
         frames: u64,
         wanted: impl Fn(u64) -> bool,
         mut each: impl FnMut(u64, &[u8]) -> Result<()>,
+        mut passes: impl FnMut(u64, [f64; 5]),
     ) -> Result<()> {
         let mut t = self.target(extent, scale)?;
         let out = self.image(
@@ -913,6 +1053,9 @@ impl Gpu {
             } }
             self.submit(&t, None, None)?;
             unsafe { self.device.wait_for_fences(&[t.fence], true, u64::MAX)? };
+            if let Some(p) = self.pass_times(&t) {
+                passes(i, p);
+            }
             if wanted(i) {
                 let data = unsafe { std::slice::from_raw_parts(rb.ptr, bytes as usize) };
                 each(i, data)?;
@@ -960,6 +1103,8 @@ struct Bindings {
     scene: vk::ImageView,
     prev: vk::ImageView,
     cur: vk::ImageView,
+    roses: (vk::Buffer, u64),
+    fields: vk::ImageView,
     tlas: Option<vk::AccelerationStructureKHR>,
     prims: Option<(vk::Buffer, u64)>,
 }
