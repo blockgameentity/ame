@@ -1,6 +1,8 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#ifndef NO_RT
 #extension GL_EXT_ray_query : require
+#endif
 // A moon over the night sea, drawn as anime line art over ray-traced waves.
 //
 // The near sea is real geometry: tiles in a hardware BVH (scene.rs) bound an
@@ -17,9 +19,11 @@
 // Output: linear HDR; the composite pass adds halos, trails, snow, limits.
 #include "common.glsl"
 
+#ifndef NO_RT
 // Tile boxes, lo and hi per tile (scene.rs Tile).
 layout(std430, set = 0, binding = 1) readonly buffer Tiles { vec4 tile[]; };
 layout(set = 0, binding = 2) uniform accelerationStructureEXT tlas;
+#endif
 
 layout(location = 0) in vec2 vuv;
 layout(location = 0) out vec4 outColor;
@@ -95,7 +99,7 @@ Ripple ripples(vec2 x, float fp, int i0) {
         float k = TAU / wl;
         float th = 0.25 + 1.3 * (fract(fi * 0.618) - 0.5);
         vec2 dir = vec2(-sin(th), -cos(th));
-        float steep = 0.09 * (1.0 - 0.4 * fract(fi * 0.37));
+        float steep = 0.09 * (1.0 - 0.4 * fract(fi * 0.37)) * (1.0 + 0.4 * F.audio.y);
         float a = steep / k;
         float ph = k * dot(dir, x) - waveOm(k) * T() + fi * 1.9;
         float seen = smoothstep(1.5 * fp, 5.0 * fp, wl);
@@ -106,6 +110,7 @@ Ripple ripples(vec2 x, float fp, int i0) {
 }
 
 // ---------------------------------------------------------- ray tracing
+#ifndef NO_RT
 // The first point inside tile i where the ray dips below the waves: march
 // the stretch of ray inside the box, then bisect.
 float marchTile(vec3 o, vec3 d, uint i, float tmin, float tmax) {
@@ -171,6 +176,37 @@ bool seaOccluded(vec3 ro, vec3 rd, float tmax) {
     }
     return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
 }
+#else
+// Without ray tracing (laptops, NO_RT): march the heightfield along the ray
+// through the slab the waves can reach, then bisect. No BVH and no shadow or
+// reflection rays (quality 0); the far sea falls back to the plane as usual.
+const float WAVE_TOP = 0.7;   // over the sum of GEOW amplitudes
+float traceSea(vec3 ro, vec3 rd, float tmin, float tmax) {
+    if (rd.y > -1e-4) return -1.0;
+    float t0 = max(tmin, (WAVE_TOP - ro.y) / rd.y);
+    float t1 = min(min(tmax, (-WAVE_TOP - ro.y) / rd.y), SEA_R);
+    if (!(t0 < t1)) return -1.0;
+    const int N = 14;
+    float a = t0;
+    for (int k = 1; k <= N; k++) {
+        // Denser near the start of the stretch, where crests stand.
+        float u = float(k) / float(N);
+        float b = mix(t0, t1, u * u);
+        vec3 q = ro + rd * b;
+        if (q.y < seaH(q.xz)) {
+            for (int j = 0; j < 5; j++) {
+                float m = 0.5 * (a + b);
+                vec3 pm = ro + rd * m;
+                if (pm.y < seaH(pm.xz)) b = m; else a = m;
+            }
+            return b;
+        }
+        a = b;
+    }
+    return -1.0;
+}
+bool seaOccluded(vec3 ro, vec3 rd, float tmax) { return false; }
+#endif
 
 // ------------------------------------------------------------ helpers
 float calm() { return F.knobs.x; }
@@ -184,7 +220,7 @@ vec3 accentTint() { return pal(ACCENT) / max(lum(pal(ACCENT)), 1e-3); }
 // Haze toward the horizon glow, by distance.
 vec3 horizonColor(vec3 rd) {
     float a = acos(clamp(dot(rd, F.moon.xyz), -1.0, 1.0));
-    return pal(OVERLAY) * 0.8 + pal(ACCENT) * 0.010 * exp(-a / 0.5);
+    return pal(OVERLAY) * 0.8 + pal(ACCENT) * 0.010 * exp(-a / 0.5) * moonLight();
 }
 
 // ------------------------------------------------------------ HPPD warp
@@ -198,7 +234,7 @@ vec2 warp(vec2 desk, vec2 focus) {
     // The moon stays round: the flow goes around its disc.
     float dm = length(desk - focus) / (F.moon.w / F.pano.x);
     d *= smoothstep(1.25, 3.0, dm);
-    float amp = (0.45 + 2.0 * I) * (1.0 - calm());
+    float amp = (0.45 + 2.0 * I) * (1.0 - calm()) * (1.0 + 0.5 * F.audio.x);
     float br = sin(F.slow.x) * (0.0018 + 0.007 * I) * (1.0 - calm());
     return desk + d * amp + (desk - focus) * br;
 }
@@ -223,7 +259,7 @@ float stars(vec2 P, float opx, float boost) {
         float d = length(q);
         float b = layer == 0 ? mix(0.12, 1.0, h.y * h.y) : mix(0.08, 0.25, h.x);
         float size = layer == 0 ? mix(0.7, 1.7, h.y) : 0.6;
-        float tw = 0.8 + 0.2 * sin(onTwos() * (0.6 + 1.8 * h.x) + h.y * TAU);
+        float tw = (0.8 + 0.2 * sin(onTwos() * (0.6 + 1.8 * h.x) + h.y * TAU)) * (1.0 + 0.6 * F.audio.z * h.x);
         s += b * tw * (1.0 - smoothstep(size - 0.5, size + 0.8, d));
         if (layer == 0 && b > 0.7) {
             // A drawn glint: four thin spikes.
@@ -282,6 +318,14 @@ vec3 moonDisc(vec3 rd, float opx, out float cover) {
         float inside = 1.0 - smoothstep(cr * 0.7, cr, length(dq + vec2(0.25, 0.2) * cr));
         c = mix(c, base * 0.8, (1.0 - smoothstep(cr * 0.95, cr, length(dq))) * (1.0 - inside) * 0.6);
     }
+    // Phase: the disc is a sphere lit from where the real sun is (sky.rs),
+    // with an inked terminator; the dark part keeps a trace of earthshine.
+    float ci = 2.0 * F.moonx.x - 1.0, si = sqrt(max(1.0 - ci * ci, 0.0));
+    vec3 sd = vec3(si * cos(F.moonx.y), si * sin(F.moonx.y), ci);
+    float ld = dot(vec3(q, sqrt(max(1.0 - r * r, 0.0))), sd);
+    float lw = 1.5 * pq * max(si, 0.2);
+    c = mix(base * 0.06 + pal(SURFACE) * 0.4, c, smoothstep(-lw, lw, ld));
+    c = mix(c, base * 0.35, line(abs(ld) / max(si * pq, 1e-5), 0.8) * 0.5 * step(0.05, si) * step(0.03, F.moonx.x));
     float limb = line(abs(r - (1.0 - 1.5 * pq)) / pq, 0.9);
     return mix(c, base * 0.4, limb * 0.8);
 }
@@ -325,7 +369,7 @@ vec3 sky(vec3 rd, vec3 rdStars, vec2 P, float opx) {
     float a = acos(clamp(dot(rd, L), -1.0, 1.0));
     vec3 c = pal(BG) * 0.9;
     c += pal(OVERLAY) * 0.6 * exp(-max(v, 0.0) / 0.09);
-    c += pal(ACCENT) * (0.012 * exp(-a / 0.4) + 0.05 * exp(-max(a - F.moon.w, 0.0) / 0.035));
+    c += pal(ACCENT) * (0.012 * exp(-a / 0.4) + 0.05 * exp(-max(a - F.moon.w, 0.0) / 0.035)) * moonLight();
 
     // The sky turns: stars and Milky Way rotate about a pole low in the
     // north-west, one turn in about two hours (trails make them streak).
@@ -351,6 +395,32 @@ vec3 skyRefl(vec3 r, float opx) {
     return horizonColor(r);
 }
 
+// ------------------------------------------------------- bioluminescence
+// Pink light in the water itself: patches of it drift on the swell, glow
+// along the crests and hold slow sparks that swell and fade (never blink).
+// Bass and beats in the music feed it.
+float bioPatch(vec2 x) { return smoothstep(0.2, 0.75, snoise(vec3(x * 0.05, T() * 0.03 + 3.0))); }
+
+vec3 bioGlow(vec3 p, float t, float opx) {
+    float patchy = bioPatch(p.xz);
+    if (patchy <= 0.0) return vec3(0);
+    float crest = smoothstep(0.12, 0.45, p.y);
+    float boost = 1.0 + 1.2 * F.audio.x + 0.8 * F.audio.w;
+    // One spark at most per half-unit cell; sparks smaller than a pixel
+    // spread to one and dim (the same light), so the far sea never sparkles.
+    vec2 cell = floor(p.xz / 0.5);
+    vec3 h = hash33(vec3(cell, 77.0 + float(F.info.z)));
+    float sp = 0.0;
+    if (h.z < 0.3) {
+        vec2 cc = (cell + 0.2 + 0.6 * h.xy) * 0.5;
+        float rs = 0.035, s = max(rs, 0.7 * t * opx);
+        vec2 dv = p.xz - cc;
+        float tw = pow(0.5 + 0.5 * sin(T() * (0.35 + 0.5 * h.x) + h.y * TAU), 3.0);
+        sp = exp(-dot(dv, dv) / (2.0 * s * s)) * (rs * rs) / (s * s) * tw;
+    }
+    return pal(ACCENT) * patchy * (0.04 * crest + 0.6 * sp * (0.4 + crest)) * boost * (1.0 - calm());
+}
+
 // The water's colour at one point: normal `n`, unresolved slope variance
 // `var`, `lit` = 0 where a crest shades it from the moon, `refl` = what the
 // reflected ray sees.
@@ -360,7 +430,8 @@ vec3 water(vec3 rd, float t, vec3 n, float var, float lit, vec3 refl) {
     float cosv = max(dot(-rd, n), 0.0);
     float fres = 0.02 + 0.98 * pow(1.0 - cosv, 5.0);
     // Cel: faces turned to the moon a step lighter, unless a crest shades them.
-    float face = smoothstep(0.22, 0.27, dot(n, L)) * lit;
+    float ml = moonLight();
+    float face = smoothstep(0.22, 0.27, dot(n, L)) * lit * smoothstep(0.1, 0.4, ml);
     vec3 deep = mix(pal(BG) * 0.75, mix(pal(BG), pal(SURFACE), 0.8), face);
     vec3 c = mix(deep, refl, clamp(fres * 1.15, 0.0, 1.0));
 
@@ -373,8 +444,8 @@ vec3 water(vec3 rd, float t, vec3 n, float var, float lit, vec3 refl) {
     float g = exp(-dot(dlt, dlt) / (2.0 * v)) * lit;
     float band = smoothstep(0.10, 0.15, g);
     float core = smoothstep(0.5, 0.58, g);
-    c = mix(c, acc * 0.4, band * 0.65);
-    c = mix(c, mix(acc, pal(FG), 0.35) * 0.95, core);
+    c = mix(c, acc * 0.4, band * 0.65 * ml);
+    c = mix(c, mix(acc, pal(FG), 0.35) * 0.95, core * smoothstep(0.2, 0.6, ml));
 
     float haze = 1.0 - exp(-t / 1400.0);
     return mix(c, horizonColor(rd), haze * 0.85);
@@ -441,6 +512,7 @@ vec3 nearSea(vec3 ro, vec3 rd, float t, vec2 P, float opx) {
         }
     }
     vec3 c = water(rd, t, n, rp.var, lit, refl);
+    c += bioGlow(p, t, opx);
 
     // Ink along the crests, antialiased: if a ray 2.2 px higher passes over
     // this crest, bisect for where its silhouette is (to a tenth of a pixel)
@@ -781,6 +853,15 @@ vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, fl
         // ones running off its rim as it rocks.
         if (onSea && s.landed > 0.0) {
             float dd = length(hp.xz - s.W.xz);
+            // Bioluminescence: a burst of light where it lands, then a faint
+            // pool round it while it floats.
+            float boost = 1.0 + 1.2 * F.audio.x + 0.8 * F.audio.w;
+            float sinceL = s.age - ROSE_LAND;
+            if (sinceL > 0.0 && sinceL < 6.0) {
+                float rr = 0.4 + 0.35 * sinceL;
+                c += pal(ACCENT) * 0.3 * exp(-dd * dd / (rr * rr)) * pow(1.0 - sinceL / 6.0, 2.0) * boost;
+            }
+            c += pal(ACCENT) * 0.07 * exp(-dd * dd / (1.4 * ROSE_SCALE * ROSE_SCALE)) * s.landed * s.alpha * boost;
             vec3 rdh = normalize(hp - ro);
             float fpw = length(hp - ro) * opx / max(-rdh.y, 0.02);
             float since = s.age - ROSE_LAND;
@@ -789,12 +870,13 @@ vec3 roses(vec3 c, vec2 Pw, vec2 deskRaw, vec2 moonDesk, bool raw, float opx, fl
                 if (R <= 0.0 || since > 5.0) continue;
                 float l = 1.0 - smoothstep(0.04, 0.04 + 1.2 * fpw, abs(dd - R));
                 c = mix(c, pal(ACCENT) * 0.55, l * (1.0 - since / 5.0) * 0.7);
+                c += pal(ACCENT) * 0.25 * l * (1.0 - since / 5.0);
             }
             for (int m = 0; m < 2; m++) {
                 float ph = fract(s.age * 0.3 + float(m) * 0.5);
                 float R = ROSE_SCALE * (0.75 + 0.9 * ph);
                 float l = 1.0 - smoothstep(0.02, 0.02 + 1.2 * fpw, abs(dd - R));
-                c = mix(c, mix(pal(MUTED), pal(ACCENT), 0.35) * 0.5, l * (1.0 - ph) * 0.5 * s.alpha * s.landed);
+                c = mix(c, mix(pal(MUTED), pal(ACCENT), 0.7) * 0.55, l * (1.0 - ph) * 0.5 * s.alpha * s.landed);
             }
         }
 
@@ -875,8 +957,41 @@ vec3 crestDashes(vec3 c, vec3 p, vec3 rd, float t, vec2 P) {
     amt *= smoothstep(70.0, 180.0, t);
     vec2 mp = panoOfDir(F.moon.xyz);
     float road = exp(-pow((P.x - mp.x) / (0.03 + 1.6 * abs(rd.y)), 2.0));
+    road *= moonLight();
     vec3 lc = mix(mix(pal(MUTED), pal(FG), 0.25) * 0.5, mix(pal(ACCENT), pal(FG), 0.3) * 0.9, road);
+    // Far crests in a glowing patch carry its colour.
+    lc = mix(lc, pal(ACCENT) * 0.7, bioPatch(p.xz) * 0.55 * (1.0 + 0.5 * F.audio.x));
     return mix(c, lc, amt * 0.8);
+}
+
+// ------------------------------------------------------- window ripples
+// A window that closed, was minimised or moved away leaves ripples on the
+// sea below where it stood (above the horizon: out on the water beneath
+// it): ink rings running outwards, their crests lit by the glowing water.
+vec3 windowRipples(vec3 c, vec3 hp, vec3 ro, float opx) {
+    for (int i = 0; i < 4; i++) {
+        vec4 r = F.ripples[i];
+        if (r.w <= 0.0 || r.z >= 12.0) continue;
+        vec2 Pp = panoOf(r.xy);
+        float v = min(Pp.y, -F.pano.w / 45.0);
+        float D = F.pano.w / -v;
+        vec2 W = D * vec2(sin(Pp.x), cos(Pp.x));
+        float dd = length(hp.xz - W);
+        float speed = 1.3 * sqrt(D / 15.0);
+        if (dd > speed * r.z + 1.0) continue;
+        vec3 rdh = normalize(hp - ro);
+        float fpw = length(hp - ro) * opx / max(-rdh.y, 0.02);
+        float fade = r.w * pow(1.0 - r.z / 12.0, 2.0);
+        for (int m = 0; m < 4; m++) {
+            float age = r.z - float(m) * 0.45;
+            if (age <= 0.0) continue;
+            float l = 1.0 - smoothstep(0.03, 0.03 + 1.2 * fpw, abs(dd - speed * age));
+            float k = fade * (1.0 - 0.2 * float(m));
+            c = mix(c, mix(pal(MUTED), pal(FG), 0.3) * 0.6, l * k * 0.6);
+            c += pal(ACCENT) * l * k * 0.25 * (1.0 + F.audio.x);
+        }
+    }
+    return c;
 }
 
 // ------------------------------------------------------------------ main
@@ -913,14 +1028,15 @@ void main() {
 
     if (onSea) c = crestDashes(c, ro + rd * depth, rd, depth, P);
     c = roses(c, P, deskRaw, moonDesk, raw, opx, depth, onSea, ro + rd * min(depth, 1e5));
+    if (onSea) c = windowRipples(c, ro + rd * min(depth, 1e5), ro, opx);
 
     // Form constant: rings around the moon, flowing inward; a trace of them
     // always, strong in episodes.
     if (!raw) {
         float r = length(desk - moonDesk) / (F.moon.w / F.pano.x);
         float rings = cos(TAU * 4.0 * log(max(r, 1e-3)) + TAU * 0.2 * T());
-        float mask = smoothstep(1.15, 1.6, r) * (1.0 - smoothstep(3.5, 11.0, r));
-        c *= 1.0 + (0.02 + gate() * 0.22) * rings * mask;
+        float mask = smoothstep(1.15, 1.6, r) * (1.0 - smoothstep(3.5, 11.0, r)) * moonUp();
+        c *= 1.0 + (0.02 + gate() * 0.22 + 0.06 * F.audio.w) * rings * mask;
     }
 
     if (F.info.y == 2u) c = vec3(min(depth, 1e4) / 300.0);

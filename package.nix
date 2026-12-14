@@ -10,6 +10,7 @@
   wayland,
   vulkan-loader,
   mesa,
+  pipewire,
   runCommand,
 }:
 let
@@ -37,6 +38,8 @@ let
     ];
     buildInputs = [ wayland ];
     GLSLANG = "${glslang}/bin/glslang";
+    # Music input (src/audio.rs).
+    AME_PW_RECORD = "${pipewire}/bin/pw-record";
     # ash dlopens libvulkan.so.1 (ICDs come from /run/opengl-driver).
     postFixup = ''
       patchelf --add-rpath ${lib.makeLibraryPath [ vulkan-loader wayland ]} $out/bin/ame
@@ -47,6 +50,8 @@ let
       mkdir $out
       ${ame}/bin/ame render --size 688x288 --t 1000 --warmup 0.2 --out $out/wide.png
       ${ame}/bin/ame render --size 216x384 --t 1000 --warmup 0.2 --out $out/portrait.png
+      # The laptop path: no ray tracing.
+      ${ame}/bin/ame render --size 688x288 --t 1000 --warmup 0.2 --rt off --out $out/wide-nort.png
     '';
     meta = {
       description = "Live wallpaper: a moon over a ray-traced night sea in anime line art, seen with HPPD";

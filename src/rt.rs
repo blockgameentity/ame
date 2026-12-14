@@ -49,13 +49,13 @@ fn accel(gpu: &Gpu, ty: vk::AccelerationStructureTypeKHR, size: u64) -> Result<A
         false,
     )?;
     let handle = unsafe {
-        gpu.as_fn.create_acceleration_structure(
+        gpu.as_fn().create_acceleration_structure(
             &vk::AccelerationStructureCreateInfoKHR::default().buffer(buffer.buffer).size(size).ty(ty),
             None,
         )?
     };
     let address = unsafe {
-        gpu.as_fn.get_acceleration_structure_device_address(
+        gpu.as_fn().get_acceleration_structure_device_address(
             &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle),
         )
     };
@@ -63,7 +63,7 @@ fn accel(gpu: &Gpu, ty: vk::AccelerationStructureTypeKHR, size: u64) -> Result<A
 }
 
 fn destroy_accel(gpu: &Gpu, a: &Accel) {
-    unsafe { gpu.as_fn.destroy_acceleration_structure(a.handle, None) };
+    unsafe { gpu.as_fn().destroy_acceleration_structure(a.handle, None) };
     gpu.destroy_buffer(&a.buffer);
 }
 
@@ -111,7 +111,7 @@ impl World {
                 .geometries(geom);
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
             unsafe {
-                gpu.as_fn.get_acceleration_structure_build_sizes(
+                gpu.as_fn().get_acceleration_structure_build_sizes(
                     vk::AccelerationStructureBuildTypeKHR::DEVICE,
                     &info,
                     Some(&[ring.count]),
@@ -133,7 +133,7 @@ impl World {
             .collect();
         let range_refs: Vec<Option<&[vk::AccelerationStructureBuildRangeInfoKHR]>> =
             ranges.iter().map(|r| Some(&r[..])).collect();
-        one_shot(gpu, |cmd| unsafe { gpu.as_fn.cmd_build_acceleration_structures(cmd, &infos, &range_refs) })
+        one_shot(gpu, |cmd| unsafe { gpu.as_fn().cmd_build_acceleration_structures(cmd, &infos, &range_refs) })
             .context("building the cloud BLASes")?;
         for s in &scratches {
             gpu.destroy_buffer(&s.buffer);
@@ -206,7 +206,7 @@ impl Tlas {
         let info = Self::info(&geom);
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe {
-            gpu.as_fn.get_acceleration_structure_build_sizes(
+            gpu.as_fn().get_acceleration_structure_build_sizes(
                 vk::AccelerationStructureBuildTypeKHR::DEVICE,
                 &info,
                 Some(&[count]),
@@ -274,7 +274,7 @@ impl Tlas {
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: self.scratch.address });
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(self.count)];
         unsafe {
-            gpu.as_fn.cmd_build_acceleration_structures(cmd, &[info], &[Some(&range[..])]);
+            gpu.as_fn().cmd_build_acceleration_structures(cmd, &[info], &[Some(&range[..])]);
             let mb = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
                 .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)

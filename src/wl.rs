@@ -10,7 +10,9 @@
 //! callback). Culling: an output that stops sending callbacks (switched off),
 //! that windows cover completely, or that the lock screen hides is not drawn
 //! at all; one that windows cover in part ray-traces only the bounding box of
-//! what is still visible (Wayfire IPC, covered_outputs).
+//! what is still visible (Wayfire IPC, covered_outputs). The same poll
+//! notices windows closing, minimising or being moved away: each leaves
+//! ripples on the sea where it was (window_events).
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
 use smithay_client_toolkit::{
@@ -116,6 +118,12 @@ struct App {
     calm_target: f32,
     paused: bool,
     covered: Arc<Mutex<Coverage>>,
+    /// Windows that closed or moved (from the IPC thread), and the ripples
+    /// they left: desk x, y (mm), start (unix s), strength.
+    events: Arc<Mutex<Vec<WinEvent>>>,
+    ripples: Vec<[f64; 4]>,
+    audio: Option<crate::audio::Levels>,
+    loc: (f64, f64),
     on_battery: bool,
     battery_checked: Instant,
     last_tick: Instant,
@@ -159,17 +167,24 @@ pub fn run(cfg: Config) -> Result<()> {
         &cfg.gpu,
         &[ash::khr::surface::NAME, ash::khr::wayland_surface::NAME],
         None,
+        cfg.ray_tracing(),
     )?;
-    eprintln!("ame: rendering on {}", gpu.adapter);
+    eprintln!("ame: rendering on {}{}", gpu.adapter, if gpu.rt { "" } else { ", without ray tracing" });
     let surface_fn = ash::khr::surface::Instance::load(&gpu.entry, &gpu.instance);
     let wl_surface_fn = ash::khr::wayland_surface::Instance::load(&gpu.entry, &gpu.instance);
     let swapchain_fn = ash::khr::swapchain::Device::load(&gpu.instance, &gpu.device);
     let sea = Sea::build();
-    gpu.upload_world(&sea)?;
-    eprintln!("ame: {} sea tiles in the BVH", sea.tiles.len());
+    if gpu.rt {
+        gpu.upload_world(&sea)?;
+        eprintln!("ame: {} sea tiles in the BVH", sea.tiles.len());
+    }
+    let loc = cfg.location();
+    eprintln!("ame: the moon as seen from {:.1}, {:.1}", loc.0, loc.1);
+    let audio = cfg.music.then(crate::audio::spawn);
 
     let covered = Arc::new(Mutex::new(Coverage::default()));
-    spawn_coverage_watch(covered.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    spawn_coverage_watch(covered.clone(), events.clone());
 
     let pal = cfg.palette_linear()?;
     let mut app = App {
@@ -193,6 +208,10 @@ pub fn run(cfg: Config) -> Result<()> {
         calm_target: 0.0,
         paused: false,
         covered,
+        events,
+        ripples: Vec::new(),
+        audio,
+        loc,
         on_battery: on_battery(),
         battery_checked: Instant::now(),
         last_tick: Instant::now(),
@@ -312,7 +331,44 @@ impl App {
     }
 
     fn quality(&self) -> u32 {
-        if self.on_battery { 1 } else { 2 }
+        if !self.gpu.rt {
+            0
+        } else if self.on_battery {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Music levels now.
+    fn audio(&self) -> [f32; 4] {
+        self.audio.as_ref().and_then(|a| a.lock().ok().map(|l| *l)).unwrap_or([0.0; 4])
+    }
+
+    /// Up to four live ripples, newest first: desk x, y, age, strength.
+    fn ripples_at(&self, t: f64) -> [[f32; 4]; 4] {
+        let mut out = [[0.0f32; 4]; 4];
+        for (o, r) in out.iter_mut().zip(self.ripples.iter().rev().filter(|r| t - r[2] < RIPPLE_LIFE)) {
+            *o = [r[0] as f32, r[1] as f32, (t - r[2]).max(0.0) as f32, r[3] as f32];
+        }
+        out
+    }
+
+    /// Windows that went away since the last tick become ripples on the desk.
+    fn take_events(&mut self) {
+        let evs = self.events.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
+        for e in evs {
+            let Some(v) = self.views.iter().find(|v| v.name == e.output) else { continue };
+            let x = v.slice.origin_mm[0] as f64 + e.x * v.slice.mm_per_px[0] as f64;
+            let y = v.slice.origin_mm[1] as f64 + e.y * v.slice.mm_per_px[1] as f64;
+            let strength = (e.size / 900.0).clamp(0.5, 1.4);
+            self.ripples.push([x, y, e.at, strength]);
+        }
+        let t = now_t();
+        self.ripples.retain(|r| t - r[2] < RIPPLE_LIFE);
+        if self.ripples.len() > 4 {
+            self.ripples.drain(..self.ripples.len() - 4);
+        }
     }
 
     /// Until the next wall-clock frame.
@@ -341,6 +397,7 @@ impl App {
                 }
             }
         }
+        self.take_events();
         let fps = self.fps();
         let tick = (now_t() * fps).floor() as i64;
         let covered = self.covered.lock().map(|c| c.clone()).unwrap_or_default();
@@ -526,6 +583,9 @@ impl App {
             intensity: Some(0.0),
             debug: 0,
             quality: self.quality(),
+            loc: self.loc,
+            audio: [0.0; 4],
+            ripples: [[0.0; 4]; 4],
         };
         let name = v.name.clone();
         let (cfg, pal, sea) = (&self.cfg, &self.pal, &self.sea);
@@ -599,6 +659,9 @@ impl App {
             intensity: None,
             debug: 0,
             quality: self.quality(),
+            loc: self.loc,
+            audio: self.audio(),
+            ripples: self.ripples_at(t),
         };
         let uniform = frame_uniform(&self.cfg, &self.pal, &input);
         let angles = self.sea.angles(t);
@@ -745,8 +808,10 @@ impl App {
             "paused": self.paused,
             "calm": self.calm_target > 0.5,
             "battery": self.on_battery,
-            "intensity": crate::schedule::intensity(t, self.cfg.seed) * self.cfg.intensity as f64,
-            "episode": crate::schedule::episode(t, self.cfg.seed),
+            "intensity": crate::schedule::intensity(t) * self.cfg.intensity as f64,
+            "ray_tracing": self.gpu.rt,
+            "music": self.audio(),
+            "ripples": self.ripples.len(),
             "outputs": views,
         })
         .to_string()
@@ -857,17 +922,23 @@ type Coverage = std::collections::HashMap<String, Option<Vec<[f32; 4]>>>;
 /// More visible pieces than this are drawn as their bounding box.
 const MAX_RECTS: usize = 16;
 
-fn spawn_coverage_watch(covered: Arc<Mutex<Coverage>>) {
+fn spawn_coverage_watch(covered: Arc<Mutex<Coverage>>, events: Arc<Mutex<Vec<WinEvent>>>) {
     let Some(sock) = std::env::var_os("WAYFIRE_SOCKET") else { return };
     std::thread::spawn(move || {
         let mut last_err: Option<String> = None;
         loop {
+            let mut tracker = Tracker::default();
             match UnixStream::connect(&sock) {
                 Ok(mut s) => loop {
-                    match covered_outputs(&mut s) {
-                        Ok(set) => {
+                    match covered_outputs(&mut s, &mut tracker) {
+                        Ok((set, evs)) => {
                             if let Ok(mut c) = covered.lock() {
                                 *c = set;
+                            }
+                            if !evs.is_empty() {
+                                if let Ok(mut e) = events.lock() {
+                                    e.extend(evs);
+                                }
                             }
                         }
                         Err(e) => {
@@ -905,13 +976,12 @@ fn ipc(s: &mut UnixStream, method: &str) -> Result<serde_json::Value> {
 /// workspace (opaque toplevels; panels are glass and do not count) are
 /// rasterised on a coarse grid, and the cells no window covers are merged
 /// into a few rectangles: what is visible. While the screen is locked nothing is.
-fn covered_outputs(s: &mut UnixStream) -> Result<Coverage> {
+/// Also returns the windows that went away since the last poll.
+fn covered_outputs(s: &mut UnixStream, tracker: &mut Tracker) -> Result<(Coverage, Vec<WinEvent>)> {
     let outputs = ipc(s, "window-rules/list-outputs")?;
     let views = ipc(s, "window-rules/list-views")?;
     let locked = session_locked();
-    let geo = |v: &serde_json::Value| -> Option<[f64; 4]> {
-        Some([v["x"].as_f64()?, v["y"].as_f64()?, v["width"].as_f64()?, v["height"].as_f64()?])
-    };
+    let events = if locked { Vec::new() } else { window_events(tracker, &outputs, &views, now_t()) };
     let mut out = Coverage::new();
     for o in outputs.as_array().into_iter().flatten() {
         let Some(name) = o["name"].as_str() else { continue };
@@ -964,7 +1034,106 @@ fn covered_outputs(s: &mut UnixStream) -> Result<Coverage> {
         };
         out.insert(name.to_string(), vis);
     }
-    Ok(out)
+    Ok((out, events))
+}
+
+fn geo(v: &serde_json::Value) -> Option<[f64; 4]> {
+    Some([v["x"].as_f64()?, v["y"].as_f64()?, v["width"].as_f64()?, v["height"].as_f64()?])
+}
+
+/// How long a window's ripples last (s).
+const RIPPLE_LIFE: f64 = 12.0;
+
+/// A window gone from where it was: output-local centre (logical px), size.
+#[derive(Clone, Debug)]
+pub struct WinEvent {
+    output: String,
+    x: f64,
+    y: f64,
+    /// sqrt(width x height), px
+    size: f64,
+    /// unix time
+    at: f64,
+}
+
+#[derive(Default)]
+struct Tracker {
+    started: bool,
+    windows: std::collections::HashMap<u64, Tracked>,
+}
+
+struct Tracked {
+    /// output, centre and size as last seen
+    now: (String, f64, f64, f64),
+    /// where it last stood still on screen (None: off screen, e.g. another
+    /// workspace)
+    settled: Option<(String, f64, f64, f64)>,
+    moving: bool,
+}
+
+/// Windows that closed, were minimised, or were moved and came to rest
+/// somewhere visibly different: each is an event where it used to be.
+/// Workspace switches carry windows off screen and back without events.
+fn window_events(tr: &mut Tracker, outputs: &serde_json::Value, views: &serde_json::Value, now: f64) -> Vec<WinEvent> {
+    let size_of: std::collections::HashMap<&str, (f64, f64)> = outputs
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| Some((o["name"].as_str()?, geo(&o["geometry"]).map(|g| (g[2], g[3]))?)))
+        .collect();
+    let mut events = Vec::new();
+    let mut emit = |p: &(String, f64, f64, f64)| {
+        events.push(WinEvent { output: p.0.clone(), x: p.1, y: p.2, size: p.3, at: now });
+    };
+    let mut seen = std::collections::HashSet::new();
+    for v in views.as_array().into_iter().flatten() {
+        if v["role"].as_str() != Some("toplevel") || v["mapped"].as_bool() != Some(true) || v["minimized"].as_bool() == Some(true) {
+            continue;
+        }
+        let (Some(id), Some(out), Some(g)) = (v["id"].as_u64(), v["output-name"].as_str(), geo(&v["geometry"])) else { continue };
+        let Some(&(ow, oh)) = size_of.get(out) else { continue };
+        let p = (out.to_string(), g[0] + g[2] / 2.0, g[1] + g[3] / 2.0, (g[2] * g[3]).sqrt());
+        let on_screen = (0.0..=ow).contains(&p.1) && (0.0..=oh).contains(&p.2);
+        seen.insert(id);
+        match tr.windows.get_mut(&id) {
+            None => {
+                tr.windows.insert(id, Tracked { settled: on_screen.then(|| p.clone()), now: p, moving: false });
+            }
+            Some(w) => {
+                let moved = w.now.0 != p.0 || (w.now.1 - p.1).hypot(w.now.2 - p.2) > 30.0;
+                if moved {
+                    w.moving = true;
+                } else if w.moving {
+                    // Came to rest: ripples where it stood, if it now stands
+                    // somewhere visibly else on screen (not another workspace).
+                    w.moving = false;
+                    if let Some(s) = &w.settled {
+                        if on_screen && (s.0 != p.0 || (s.1 - p.1).hypot(s.2 - p.2) > 120.0) && tr.started {
+                            emit(s);
+                        }
+                    }
+                    w.settled = on_screen.then(|| p.clone());
+                } else if w.settled.is_none() && on_screen {
+                    w.settled = Some(p.clone());
+                }
+                w.now = p;
+            }
+        }
+    }
+    let started = tr.started;
+    tr.windows.retain(|id, w| {
+        let keep = seen.contains(id);
+        if !keep && !w.moving {
+            if let Some(s) = &w.settled {
+                if started {
+                    emit(s);
+                }
+            }
+        }
+        keep
+    });
+    tr.started = true;
+    events
 }
 
 /// Open grid cells -> rectangles [x0, y0, x1, y1): runs along each row,

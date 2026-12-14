@@ -1,11 +1,12 @@
 # ame
 
-A live wallpaper for Wayland: a big moon over the night sea, drawn as anime
-line art, with the sea ray-traced on the GPU. Now and then a star blooms into
-a rose, falls, and floats on the waves. Over it all, the way someone with HPPD
-(hallucinogen persisting perception disorder) sees: visual snow, trails,
-echoing outlines, a surface that breathes, halos and a faint
-starburst on the moon, rings around it, slowly drifting hue.
+A live wallpaper for Wayland: the real moon over the night sea, drawn as
+anime line art, with the sea ray-traced on the GPU and glowing where it
+breaks. Now and then a star blooms into a rose, falls, and floats on the
+waves; windows you close leave ripples; music moves it all. Over it, the way
+someone with HPPD type 2 (hallucinogen persisting perception disorder,
+steady, no episodes) sees: visual snow, trails, a surface that breathes,
+halos and a faint starburst on the moon, rings around it, drifting hue.
 
 Every monitor is a slice of one panorama, laid out on the desk in
 millimetres, so the horizon, the moon's road and a falling rose cross the
@@ -15,7 +16,25 @@ clock, so all monitors show the same instant.
 ## The picture
 
 - **Ink and one accent.** Grey and white ink on near-black; only the moon,
-  its road and the roses are in the palette's accent.
+  its road, the roses and the light in the water are in the palette's accent.
+- **The real moon** (sky.rs). Its phase and the side it is lit from are
+  tonight's, and it is where the real moon is: it rises at the left end of
+  the desk, crosses the monitors and sets at the right end (facing the
+  equator), its height scaled into the strip of sky. When it is down, or new,
+  there is no road and the sea is lit by the stars. The location is the
+  config's, or the time zone's principal city from tzdata.
+- **Glowing water.** Bioluminescent patches drift on the swell: a glow along
+  their crests and slow sparks (they swell and fade, never blink; smaller
+  than a pixel they dim instead of sparkling). Far crests in a patch are
+  pink. A landing rose sets off a burst and keeps a faint pool round itself.
+- **Window ripples.** A window that closes, is minimised or is moved away
+  leaves ink rings on the sea below where it stood, their crests lit by the
+  water (Wayfire IPC; workspace switches do not count).
+- **Music.** Whatever the default output plays (PipeWire, `pw-record` on its
+  monitor) is split into bass, mids and highs plus a beat: bass and beats
+  feed the glowing water, the breathing and the rings; mids the glitter on
+  the moon's road; highs the stars and the visual snow. Levels follow the
+  music's own loudness and fall slowly: it pulses, it never flickers.
 - **The sea** is geometry. The near water is about 2,300 tiles in a hardware
   BVH, each an AABB around its patch of an analytic, travelling heightfield
   (sharpened swells, deep-water speeds). A ray query hands each ray the tiles
@@ -40,15 +59,15 @@ clock, so all monitors show the same instant.
   depth-sorted and cel-lit from the moon (glowing at the lip where it is
   backlit). Afloat it rocks with the slope of the real waves, sits partly
   under the surface, is hidden by crests passing in front, and its reflection
-  is what the sea's reflection rays meet, so the waves break it up. It drifts
-  and sinks. One can start every 25.6 s; most slots get one, and they land
-  well inside a monitor, away from the bezels and the near foreground.
+  is the rose seen from below, mirrored and pulled sideways in slow bands.
+  It drifts and sinks. One can start every 10.24 s and nine in ten slots get
+  one, spread along the whole desk (a golden-ratio sequence through the
+  monitors' widths), away from the bezels and the near foreground.
 
-## Episodes
+## Steady
 
-Most of the time the effects are a low, slowly wandering background. Every
-18-minute slot has an 85% chance of an episode: about 90 s to rise, 1 to 2.5
-minutes held, 3 minutes to fade.
+HPPD type 2 is persistent: no episodes, no flashbacks. The effects hold at
+one level (with a faint slow wander so the picture is never static).
 
 Brightness is capped in the composite pass (a soft limiter on luminance) and
 changes slowly. Nothing strobes.
@@ -61,6 +80,7 @@ ame ctl status                 JSON: outputs, fps, what is visible, intensity
 ame ctl calm [on|off|toggle]   fade the effects to almost nothing over 3 s
 ame ctl pause | resume | reload | quit
 ame render [--output NAME | --size WxH] [--t S] [--intensity 0..1] ...
+           [--rt on|off] [--audio B,M,H,BEAT] [--ripple X_MM,Y_MM,AGE_S]
 ```
 
 ## Power
@@ -73,10 +93,14 @@ Nothing is drawn that nobody sees:
   frames; partly covered means the scene pass draws only the visible
   rectangles;
 - while `swaylock` runs, nothing is drawn;
-- on battery the scene renders at reduced resolution and quality.
+- on battery the scene renders at reduced resolution and quality;
+- on a machine with a battery (a laptop) the waves are not ray-traced at
+  all: the same shader built with `NO_RT` marches the heightfield directly,
+  with no ray-tracing extensions, BVH or shadow rays (about a third of the
+  cost); GPUs without ray queries get the same.
 
-All three monitors of a 4090 desk (7.6 Mpx) cost about 10 ms of GPU per tick
-at 24 fps when fully visible.
+All three monitors of a 4090 desk (7.6 Mpx) cost about 15 ms of GPU per tick
+at 24 fps when fully visible (about 5 ms without ray tracing).
 
 ## Configuration
 
@@ -90,6 +114,9 @@ intensity = 0.8       # scales the schedule
 seed = 1
 gpu = "auto"          # or "discrete", "integrated", a name substring
 vulkan_drivers = ""   # loader ICD filter, e.g. "*radeon*" on a PRIME laptop
+ray_tracing = "auto"  # "on", "off"; auto: off on a machine with a battery
+music = true          # react to what the default output plays
+# location = [55.7, 12.6]   # for the moon; default: the time zone's city
 
 [palette]             # bg, surface, surface_raised, overlay, border, ... accent
 accent = "#ff4d6d"

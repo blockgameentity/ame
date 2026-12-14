@@ -9,9 +9,9 @@
 //! frame while the BVH never changes. Past the tiles the sea is a plane with
 //! filtered wave normals.
 
-/// The moon: azimuth right of the main monitor's centre, elevation, angular
-/// radius (anime-sized: about ten times the real one). Degrees.
-pub const MOON: [f32; 3] = [12.0, 10.0, 2.6];
+/// The moon's angular radius (anime-sized: about ten times the real one).
+/// Degrees. Where it stands and how much is lit is the real moon (sky.rs).
+pub const MOON_RADIUS: f32 = 2.6;
 /// The main (largest) monitor spans this much of the panorama (degrees).
 pub const MAIN_HFOV: f32 = 72.0;
 /// The horizon sits this far down the main monitor.
@@ -200,10 +200,25 @@ pub fn layout(outputs: &[OutputGeom]) -> (Pano, Vec<Slice>) {
     (pano, slices)
 }
 
-/// The moon's direction (x right, y up, z ahead) and angular radius (rad).
-pub fn moon() -> [f32; 4] {
-    let (a, e) = (MOON[0].to_radians(), MOON[1].to_radians());
-    [a.sin() * e.cos(), e.sin(), a.cos() * e.cos(), MOON[2].to_radians()]
+/// The real moon at unix time `t` seen from `loc` (lat, lon), placed in the
+/// panorama: (direction x right, y up, z ahead, angular radius) and (lit
+/// fraction, bright-limb angle, above the horizon 0..1, 0).
+pub fn moon(p: &Pano, t: f64, loc: (f64, f64)) -> ([f32; 4], [f32; 4]) {
+    let m = crate::sky::moon(t, loc.0, loc.1);
+    let rad = p.rad_per_mm as f64;
+    let radius = (MOON_RADIUS as f64).to_radians();
+    let left = (p.bounds[0] - p.yaw0_mm) as f64 * rad;
+    let right = (p.bounds[2] - p.yaw0_mm) as f64 * rad;
+    let v_top = (p.horizon_mm - p.bounds[1]) as f64 * rad;
+    let (yaw, v) = crate::sky::place(&m, loc.0, left, right, v_top, radius);
+    let l = (1.0 + v * v).sqrt();
+    let dir = [yaw.sin() / l, v / l, yaw.cos() / l];
+    let s = ((v + radius) / (1.3 * radius)).clamp(0.0, 1.0);
+    let up = s * s * (3.0 - 2.0 * s);
+    (
+        [dir[0] as f32, dir[1] as f32, dir[2] as f32, radius as f32],
+        [m.lit as f32, m.limb as f32, up as f32, 0.0],
+    )
 }
 
 /// One frame's uniforms; layout matches shaders/common.glsl (std140, vec4s).
@@ -224,7 +239,7 @@ pub struct FrameUniform {
     pub canvas: [f32; 4],
     /// moon direction, angular radius
     pub moon: [f32; 4],
-    /// x breathing phase (rad), y slow noise time, z hue phase (anchors), w episode envelope
+    /// x breathing phase (rad), y slow noise time, z hue phase (anchors), w unused
     pub slow: [f32; 4],
     /// x calm (0..1), y snow gain, z form-constant gate, w (unused)
     pub knobs: [f32; 4],
@@ -236,6 +251,13 @@ pub struct FrameUniform {
     pub info: [u32; 4],
     /// every output's desk rect (mm), info.w of them: roses land well inside one
     pub outs: [[f32; 4]; 4],
+    /// the real moon: x lit fraction, y bright-limb angle (rad, from right
+    /// toward up), z above the horizon (0..1), w unused
+    pub moonx: [f32; 4],
+    /// music: bass, mids, highs, beat (0..1)
+    pub audio: [f32; 4],
+    /// window ripples on the sea: desk x, y (mm), age (s), strength (0 = none)
+    pub ripples: [[f32; 4]; 4],
 }
 
 #[cfg(test)]

@@ -5,7 +5,9 @@
 //!              every frame with hardware ray queries against the sea
 //!              (rt.rs: a BLAS of sea tiles, a TLAS per target rebuilt
 //!              each frame) into an RGBA16F image whose mip chain is then
-//!              built with blits (the halo/bloom source)
+//!              built with blits (the halo/bloom source). Without ray
+//!              tracing (laptops) the same shader built with NO_RT marches
+//!              the heightfield directly: no extensions, no BVH.
 //!   trail      full-resolution feedback buffer: tracers
 //!   composite  halos, the moon's faint starburst, trails, hue drift, visual snow, safety
 //!              limiter, dither, sRGB encode -> the swapchain or headless image
@@ -46,7 +48,9 @@ pub struct Gpu {
     scene_pipe: vk::Pipeline,
     trail_pipe: vk::Pipeline,
     composite: Vec<(vk::Format, vk::Pipeline)>,
-    pub(crate) as_fn: ash::khr::acceleration_structure::Device,
+    as_fn: Option<ash::khr::acceleration_structure::Device>,
+    /// Ray-traced waves (else the NO_RT scene shader).
+    pub rt: bool,
     pub(crate) scratch_align: u64,
     pub(crate) world: Option<crate::rt::World>,
 }
@@ -76,7 +80,7 @@ pub struct Target {
     pub scene: Image,
     pub trails: [Image; 2],
     ubo: Buffer,
-    tlas: crate::rt::Tlas,
+    tlas: Option<crate::rt::Tlas>,
     pub cmd_pool: vk::CommandPool,
     pub cmd: vk::CommandBuffer,
     pub fence: vk::Fence,
@@ -86,8 +90,9 @@ pub struct Target {
 
 impl Gpu {
     /// `want` filters adapters by name substring (case-insensitive), "discrete",
-    /// "integrated" or "auto"; `extensions` are instance extensions (surface).
-    pub fn new(want: &str, extensions: &[&CStr], drm: Option<(i64, i64)>) -> Result<Self> {
+    /// "integrated" or "auto"; `extensions` are instance extensions (surface);
+    /// `rt`: ray-trace the waves (falls back to the plain march when no GPU can).
+    pub fn new(want: &str, extensions: &[&CStr], drm: Option<(i64, i64)>, mut rt: bool) -> Result<Self> {
         let entry = unsafe { ash::Entry::load() }.context("loading libvulkan")?;
         let app = vk::ApplicationInfo::default()
             .application_name(c"ame")
@@ -118,7 +123,7 @@ impl Gpu {
                 .unwrap_or_default();
             let dev_exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
             let has = |n: &CStr| dev_exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n));
-            if !RT_EXTENSIONS.iter().all(|n| has(n)) {
+            if rt && !RT_EXTENSIONS.iter().all(|n| has(n)) {
                 continue;
             }
             let Some(qf) = unsafe { instance.get_physical_device_queue_family_properties(pd) }
@@ -157,13 +162,18 @@ impl Gpu {
         unsafe { instance.destroy_instance(None) };
         // GPUs without ray-tracing hardware (the laptop's Vega): Mesa's RADV
         // emulates ray queries in shaders when asked, before the instance.
-        if attempt == 0 && std::env::var_os("RADV_PERFTEST").is_none() {
+        if rt && attempt == 0 && std::env::var_os("RADV_PERFTEST").is_none() {
             // SAFETY: called at startup, before any thread is spawned.
             unsafe { std::env::set_var("RADV_PERFTEST", "emulate_rt") };
             attempt += 1;
             continue;
         }
-        bail!("no Vulkan 1.4 GPU with ray queries (VK_KHR_ray_query)");
+        if rt {
+            eprintln!("ame: no GPU with ray queries: drawing the waves without ray tracing");
+            rt = false;
+            continue;
+        }
+        bail!("no Vulkan 1.4 GPU");
         };
 
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -180,35 +190,36 @@ impl Gpu {
         let swapchain_ok = unsafe { instance.enumerate_device_extension_properties(pdev)? }
             .iter()
             .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::swapchain::NAME));
-        let mut exts: Vec<*const i8> = RT_EXTENSIONS.iter().map(|n| n.as_ptr()).collect();
+        let mut exts: Vec<*const i8> = if rt { RT_EXTENSIONS.iter().map(|n| n.as_ptr()).collect() } else { Vec::new() };
         if swapchain_ok {
             exts.push(ash::khr::swapchain::NAME.as_ptr());
         }
-        let device = unsafe {
-            instance.create_device(
-                pdev,
-                &vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&qinfo)
-                    .enabled_extension_names(&exts)
-                    .push(&mut f12)
-                    .push(&mut f13)
-                    .push(&mut f14)
-                    .push(&mut f_as)
-                    .push(&mut f_rq),
-                None,
-            )
+        let mut info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&qinfo)
+            .enabled_extension_names(&exts)
+            .push(&mut f12)
+            .push(&mut f13)
+            .push(&mut f14);
+        if rt {
+            info = info.push(&mut f_as).push(&mut f_rq);
         }
+        let device = unsafe { instance.create_device(pdev, &info, None) }
         .context("creating the Vulkan device")?;
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let mem = unsafe { instance.get_physical_device_memory_properties(pdev) };
 
         let mut as_props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-        let mut props2 = vk::PhysicalDeviceProperties2::default().push(&mut as_props);
-        unsafe { instance.get_physical_device_properties2(pdev, &mut props2) };
+        if rt {
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push(&mut as_props);
+            unsafe { instance.get_physical_device_properties2(pdev, &mut props2) };
+        }
         let scratch_align = (as_props.min_acceleration_structure_scratch_offset_alignment as u64).max(1);
-        let as_fn = ash::khr::acceleration_structure::Device::load(&instance, &device);
+        let as_fn = rt.then(|| ash::khr::acceleration_structure::Device::load(&instance, &device));
 
+        // Without ray tracing there is no BVH: bindings 1 (tiles) and 2 (TLAS)
+        // do not exist (the NO_RT shader declares neither).
         let bindings: Vec<_> = (0..6)
+            .filter(|&b| rt || !matches!(b, 1 | 2))
             .map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
@@ -266,12 +277,19 @@ impl Gpu {
             trail_pipe: vk::Pipeline::null(),
             composite: Vec::new(),
             as_fn,
+            rt,
             scratch_align,
             world: None,
         };
-        gpu.scene_pipe = gpu.pipeline(spv!("scene.frag"), &[SCENE_FORMAT])?;
+        let scene = if rt { &spv!("scene.frag")[..] } else { &spv!("scene_nort.frag")[..] };
+        gpu.scene_pipe = gpu.pipeline(scene, &[SCENE_FORMAT])?;
         gpu.trail_pipe = gpu.pipeline(spv!("trail.frag"), &[TRAIL_FORMAT])?;
         Ok(gpu)
+    }
+
+    /// The acceleration-structure functions (only with ray tracing).
+    pub(crate) fn as_fn(&self) -> &ash::khr::acceleration_structure::Device {
+        self.as_fn.as_ref().expect("ray tracing is off")
     }
 
     fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32> {
@@ -489,7 +507,7 @@ impl Gpu {
             std::mem::size_of::<FrameUniform>() as u64,
             vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
-        let tlas = crate::rt::Tlas::new(self)?;
+        let tlas = if self.rt { Some(crate::rt::Tlas::new(self)?) } else { None };
         unsafe {
             let cmd_pool = self.device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -528,7 +546,9 @@ impl Gpu {
             self.device.destroy_command_pool(t.cmd_pool, None);
         }
         self.destroy_buffer(&t.ubo);
-        t.tlas.destroy(self);
+        if let Some(tl) = &t.tlas {
+            tl.destroy(self);
+        }
         self.destroy_image(&t.scene);
         for i in &t.trails {
             self.destroy_image(i);
@@ -580,10 +600,16 @@ impl Gpu {
                 scene: t.scene.view,
                 prev: t.trails[1 - parity].view,
                 cur: t.trails[parity].view,
-                tlas: t.tlas.handle(),
-                prims: self.world.as_ref().map(|w| (w.prims.buffer, w.prims.size)).context("no world uploaded")?,
+                tlas: t.tlas.as_ref().map(|tl| tl.handle()),
+                prims: if self.rt {
+                    Some(self.world.as_ref().map(|w| (w.prims.buffer, w.prims.size)).context("no world uploaded")?)
+                } else {
+                    None
+                },
             };
-            t.tlas.build(self, cmd, angles);
+            if let Some(tl) = &t.tlas {
+                tl.build(self, cmd, angles);
+            }
 
             // Only part of the output visible (scene pass culling): ray-trace
             // that box and keep last frame's pixels elsewhere, hidden anyway.
@@ -760,20 +786,24 @@ impl Gpu {
             }]
         };
         let (scene, prev, cur) = (img(b.scene), img(b.prev), img(b.cur));
-        let prims = [vk::DescriptorBufferInfo { buffer: b.prims.0, offset: 0, range: b.prims.1 }];
-        let tlas = [b.tlas];
-        let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&tlas);
+        let prims = b.prims.map(|p| [vk::DescriptorBufferInfo { buffer: p.0, offset: 0, range: p.1 }]);
+        let tlas = b.tlas.map(|t| [t]);
+        let mut as_write = tlas.as_ref().map(|t| vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(t));
         let w = |binding: u32| vk::WriteDescriptorSet::default().dst_binding(binding);
-        let writes = [
+        let mut writes = vec![
             w(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&ubo),
-            w(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&prims),
-            w(2).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                .descriptor_count(1)
-                .push(&mut as_write),
             w(3).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&scene),
             w(4).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&prev),
             w(5).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&cur),
         ];
+        if let (Some(prims), Some(as_write)) = (&prims, &mut as_write) {
+            writes.push(w(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(prims));
+            writes.push(
+                w(2).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                    .descriptor_count(1)
+                    .push(as_write),
+            );
+        }
         unsafe {
             self.device.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &writes);
         }
@@ -895,8 +925,8 @@ struct Bindings {
     scene: vk::ImageView,
     prev: vk::ImageView,
     cur: vk::ImageView,
-    tlas: vk::AccelerationStructureKHR,
-    prims: (vk::Buffer, u64),
+    tlas: Option<vk::AccelerationStructureKHR>,
+    prims: Option<(vk::Buffer, u64)>,
 }
 
 pub fn range(base: u32, count: u32) -> vk::ImageSubresourceRange {

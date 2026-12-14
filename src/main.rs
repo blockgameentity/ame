@@ -1,17 +1,20 @@
 //! ame: live wallpaper. A moon over the night sea, drawn as anime line art
 //! over hardware ray-traced waves, one panorama across every monitor, seen
-//! the way someone with HPPD sees: visual snow, breathing surfaces, trails,
-//! halos, echoing outlines, drifting hue. See README.md.
+//! the way someone with HPPD (type 2: steady, no episodes) sees: visual snow,
+//! breathing surfaces, trails, halos, drifting hue. The real moon, music and
+//! the windows you close move it. See README.md.
 //!
 //!   ame [daemon]                     draw the wallpaper on every output
 //!   ame render [options]             render frames offscreen to PNG
 //!   ame ctl <command>                talk to the running daemon
 
+mod audio;
 mod config;
 mod gpu;
 mod rt;
 mod scene;
 mod schedule;
+mod sky;
 mod wl;
 
 use anyhow::{Context, Result, bail};
@@ -40,13 +43,20 @@ pub struct FrameInput {
     pub debug: u32,
     /// 0 flat, 1 + crest shadows from the moon, 2 + wave-to-wave reflections
     pub quality: u32,
+    /// Where the real moon is seen from (lat, lon, degrees).
+    pub loc: (f64, f64),
+    /// Music: bass, mids, highs, beat.
+    pub audio: [f32; 4],
+    /// Window ripples: desk x, y (mm), age (s), strength.
+    pub ripples: [[f32; 4]; 4],
 }
 
 pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> FrameUniform {
-    let sched = schedule::intensity(f.t, cfg.seed) as f32;
+    let sched = schedule::intensity(f.t) as f32;
     let i = f.intensity.unwrap_or(sched * cfg.intensity) * (1.0 - f.calm * 0.85);
     let slow = schedule::slow(f.t);
-    let e = schedule::episode(f.t, cfg.seed) as f32 * (1.0 - f.calm);
+    let (moon, moonx) = scene::moon(&f.pano, f.t, f.loc);
+    let still = 1.0 - f.calm;
     FrameUniform {
         res: [f.width as f32, f.height as f32, 1.0 / f.width as f32, 1.0 / f.height as f32],
         sres: {
@@ -57,8 +67,8 @@ pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> Fram
         view: [f.slice.origin_mm[0], f.slice.origin_mm[1], f.slice.mm_per_px[0], f.slice.mm_per_px[1]],
         pano: [f.pano.rad_per_mm, f.pano.yaw0_mm, f.pano.horizon_mm, scene::EYE_HEIGHT],
         canvas: f.pano.bounds,
-        moon: scene::moon(),
-        slow: [slow.breath, slow.drift, slow.hue, e],
+        moon,
+        slow: [slow.breath, slow.drift, slow.hue, 0.0],
         knobs: [
             f.calm,
             0.75 + 0.25 * i,
@@ -70,6 +80,9 @@ pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> Fram
         hues: hues(pal),
         info: [f.quality, f.debug, cfg.seed as u32, f.pano.n_outs],
         outs: f.pano.outs,
+        moonx,
+        audio: f.audio.map(|a| a * still),
+        ripples: f.ripples,
     }
 }
 
@@ -105,6 +118,7 @@ fn usage() -> ! {
   ame render [--output NAME | --size WxH] [--t SECONDS] [--frames N]
              [--fps F] [--warmup SECONDS] [--intensity 0..1] [--calm] [--scale S]
              [--debug N] [--quality 0..2] [--every] [--out FILE.png] [--config FILE]
+             [--rt on|off] [--audio BASS,MIDS,HIGHS,BEAT] [--ripple X_MM,Y_MM,AGE_S]
   ame ctl ping|status|calm [on|off|toggle]|pause|resume|reload|quit"
     );
     std::process::exit(2)
@@ -138,6 +152,11 @@ fn render(cfg: Config, args: &[String]) -> Result<()> {
     let mut debug = 0;
     let mut every = false;
     let mut out = PathBuf::from("ame.png");
+    let mut rt = cfg.ray_tracing();
+    let mut audio = [0.0f32; 4];
+    let mut ripples = [[0.0f32; 4]; 4];
+    let mut n_ripples = 0;
+    let list = |v: &str| -> Result<Vec<f32>> { Ok(v.split(',').map(str::parse).collect::<Result<_, _>>()?) };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().unwrap_or_else(|| usage());
@@ -159,6 +178,18 @@ fn render(cfg: Config, args: &[String]) -> Result<()> {
             "--debug" => debug = val().parse()?,
             "--every" => every = true,
             "--out" => out = PathBuf::from(val()),
+            "--rt" => rt = val() == "on",
+            "--audio" => {
+                let v = list(&val())?;
+                anyhow::ensure!(v.len() == 4, "--audio BASS,MIDS,HIGHS,BEAT");
+                audio.copy_from_slice(&v);
+            }
+            "--ripple" => {
+                let v = list(&val())?;
+                anyhow::ensure!(v.len() == 3 && n_ripples < 4, "--ripple X_MM,Y_MM,AGE_S (up to 4)");
+                ripples[n_ripples] = [v[0], v[1], v[2], 1.0];
+                n_ripples += 1;
+            }
             _ => usage(),
         }
     }
@@ -179,10 +210,19 @@ fn render(cfg: Config, args: &[String]) -> Result<()> {
         }
     };
     let pal = cfg.palette_linear()?;
-    let mut gpu = gpu::Gpu::new(&cfg.gpu, &[], None)?;
+    let mut gpu = gpu::Gpu::new(&cfg.gpu, &[], None, rt)?;
     let sea = scene::Sea::build();
-    eprintln!("ame: {} {} {w}x{h}, {} sea tiles", gpu.adapter, output.as_deref().unwrap_or("screen"), sea.tiles.len());
-    gpu.upload_world(&sea)?;
+    if rt {
+        gpu.upload_world(&sea)?;
+    }
+    eprintln!("ame: {} {} {w}x{h}, {}", gpu.adapter, output.as_deref().unwrap_or("screen"),
+        if rt { format!("{} sea tiles in the BVH", sea.tiles.len()) } else { "no ray tracing".into() });
+    let loc = cfg.location();
+    {
+        let m = sky::moon(t0, loc.0, loc.1);
+        eprintln!("ame: the moon from {:.1}, {:.1}: {:.0}% lit, altitude {:.1}°, azimuth {:.0}°", loc.0, loc.1,
+            m.lit * 100.0, m.alt.to_degrees(), m.az.to_degrees());
+    }
     // Warm up the trail buffers before the frames that are written.
     let warm = (warmup * fps).round() as u64;
     let total = warm + frames;
@@ -211,7 +251,10 @@ fn render(cfg: Config, args: &[String]) -> Result<()> {
                 calm,
                 intensity,
                 debug,
-                quality,
+                quality: if rt { quality } else { 0 },
+                loc,
+                audio,
+                ripples: ripples.map(|r| if r[3] > 0.0 { [r[0], r[1], r[2] + (t - t0) as f32, r[3]] } else { r }),
             }), sea.angles(t))
         },
         total,

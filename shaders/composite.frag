@@ -55,7 +55,7 @@ void main() {
         float rmm = F.moon.w / F.pano.x;
         vec2 d = (desk - md) / rmm;
         float r = length(d);
-        float g = (0.3 + 0.4 * Iv) * (1.0 - calm);
+        float g = (0.3 + 0.4 * Iv) * (1.0 - calm) * moonLight();
         if (r > 1.0) {
             float th = atan(d.y, d.x) + T() * 0.004;
             float rays = pow(abs(cos(3.0 * th)), 90.0) * exp(-(r - 1.0) / 2.2);
@@ -83,7 +83,7 @@ void main() {
         vec3 r2 = hashu(uvec3(fc / 2u, fr * 7u + 3u));
         float n = mix(r1.x + r1.y - 1.0, r2.x + r2.y - 1.0, step(r1.z, 0.3));
         float cluster = 0.8 + 0.4 * snoise(vec3(desk / 40.0, T() * 0.25));
-        float sigma = mix(0.032, 0.012, smoothstep(0.15, 0.6, L)) * F.knobs.y * cluster * (1.0 - 0.7 * calm);
+        float sigma = mix(0.032, 0.012, smoothstep(0.15, 0.6, L)) * F.knobs.y * cluster * (1.0 - 0.7 * calm) * (1.0 + 0.6 * F.audio.z);
         lab.x += n * sigma * 2.45;
         if (r2.z < 0.06) {
             float hh = anchorHue(int(r1.z * 8.0) % 8);

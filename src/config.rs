@@ -21,6 +21,15 @@ pub struct Config {
     pub seed: u64,
     /// "auto", "discrete", "integrated" or part of the adapter's name.
     pub gpu: String,
+    /// Ray-traced waves: "auto" (off on a machine with a battery: a laptop
+    /// gets the plain heightfield march instead, for its battery's sake),
+    /// "on" or "off".
+    pub ray_tracing: String,
+    /// Latitude and longitude (degrees) for the real moon. Unset: the system
+    /// time zone's principal city (tzdata), which is near enough.
+    pub location: Option<[f64; 2]>,
+    /// Let the music playing on the default output move the picture.
+    pub music: bool,
     /// VK_LOADER_DRIVERS_SELECT for the daemon, e.g. "*radeon*" so a PRIME
     /// laptop never wakes its NVIDIA GPU just to enumerate it. Empty: all.
     pub vulkan_drivers: String,
@@ -101,6 +110,9 @@ impl Default for Config {
             seed: 1,
             gpu: "auto".into(),
             vulkan_drivers: String::new(),
+            ray_tracing: "auto".into(),
+            location: None,
+            music: true,
             palette: Palette::default(),
             output: BTreeMap::new(),
         }
@@ -120,6 +132,21 @@ pub fn hex_linear(hex: &str) -> Result<[f32; 4]> {
 }
 
 impl Config {
+    /// Whether to ray-trace the waves (see `ray_tracing`).
+    pub fn ray_tracing(&self) -> bool {
+        match self.ray_tracing.as_str() {
+            "on" => true,
+            "off" => false,
+            _ => !has_battery(),
+        }
+    }
+
+    /// Where the real moon is seen from: the config, else the time zone,
+    /// else somewhere mid-northern.
+    pub fn location(&self) -> (f64, f64) {
+        self.location.map(|l| (l[0], l[1])).or_else(crate::sky::zone_location).unwrap_or((50.0, 10.0))
+    }
+
     pub fn path() -> PathBuf {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -151,4 +178,14 @@ impl Config {
         }
         Ok(out)
     }
+}
+
+/// A system battery (not a mouse's or a headset's): this is a laptop.
+pub fn has_battery() -> bool {
+    let Ok(dir) = std::fs::read_dir("/sys/class/power_supply") else { return false };
+    dir.flatten().any(|e| {
+        let p = e.path();
+        let read = |f: &str| std::fs::read_to_string(p.join(f)).unwrap_or_default();
+        read("type").trim() == "Battery" && read("scope").trim() != "Device"
+    })
 }

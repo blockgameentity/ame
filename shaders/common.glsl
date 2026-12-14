@@ -12,12 +12,15 @@ layout(std140, set = 0, binding = 0) uniform FrameU {
     vec4 pano;      // rad per mm, desk x ahead, desk y of horizon, eye height
     vec4 canvas;    // desk bounds (mm): min x, min y, max x, max y
     vec4 moon;      // direction, angular radius
-    vec4 slow;      // breath phase, slow noise time, hue phase, episode E
+    vec4 slow;      // breath phase, slow noise time, hue phase, unused
     vec4 knobs;     // calm, snow gain, form-constant gate, cycle (floor(t / 1024))
     vec4 pal[16];   // linear palette (config.rs palette_linear)
     vec4 hues[2];   // OKLCh hue (radians) of palette slots 8..15
     uvec4 info;     // quality, debug view, seed, number of outputs
     vec4 outs[4];   // each output's desk rect (mm): x0, y0, x1, y1, left to right
+    vec4 moonx;     // real moon: lit fraction, bright-limb angle, above the horizon (0..1), -
+    vec4 audio;     // music: bass, mids, highs, beat (0..1)
+    vec4 ripples[4]; // window ripples: desk x, y (mm), age (s), strength (0 = none)
 } F;
 
 layout(set = 0, binding = 3) uniform sampler2D sceneTex;
@@ -150,3 +153,8 @@ vec3 dirOf(vec2 p) { return normalize(vec3(sin(p.x), p.y, cos(p.x))); }
 vec2 panoOfDir(vec3 d) { return vec2(atan(d.x, d.z), d.y / max(length(d.xz), 1e-5)); }
 // Size of one output pixel in pano units (radians, near the horizon).
 float panoPx() { return F.pano.x * F.view.w; }
+
+// The real moon: how far it is above the horizon (0..1), and how much light
+// it gives (a new moon or a set one gives almost none).
+float moonUp() { return F.moonx.z; }
+float moonLight() { return F.moonx.z * mix(0.06, 1.0, F.moonx.x); }
