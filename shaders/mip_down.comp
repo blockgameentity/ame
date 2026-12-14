@@ -1,0 +1,71 @@
+#version 460
+// 4-level compute mipmap downsample (AMD SPD-style):
+// Reads 1 bilinear sample per thread from srcTex (2x2 box of srcLevel),
+// writes up to 4 mip levels (dst1..dst4) in a single dispatch using shared memory.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcTex;
+layout(set = 0, binding = 1) writeonly uniform image2D dst1;
+layout(set = 0, binding = 2) writeonly uniform image2D dst2;
+layout(set = 0, binding = 3) writeonly uniform image2D dst3;
+layout(set = 0, binding = 4) writeonly uniform image2D dst4;
+
+layout(push_constant) uniform PC {
+    vec2 invSrcSize; // 1.0 / vec2(srcWidth, srcHeight)
+    int srcMip;
+    int numMips;     // 1..4
+} pc;
+
+shared vec3 sh[16][16];
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+
+    // Mip +1: 1 bilinear tap at the center of each 2x2 block of srcMip.
+    ivec2 s1 = imageSize(dst1);
+    vec2 uv = (vec2(gid) * 2.0 + 1.0) * pc.invSrcSize;
+    vec3 c = textureLod(srcTex, uv, float(pc.srcMip)).rgb;
+    if (gid.x < s1.x && gid.y < s1.y) {
+        imageStore(dst1, gid, vec4(c, 1.0));
+    }
+    sh[lid.y][lid.x] = c;
+    if (pc.numMips <= 1) return;
+
+    barrier();
+    if ((lid.x & 1) == 0 && (lid.y & 1) == 0) {
+        vec3 c2 = 0.25 * (sh[lid.y][lid.x] + sh[lid.y][lid.x + 1]
+                        + sh[lid.y + 1][lid.x] + sh[lid.y + 1][lid.x + 1]);
+        ivec2 p2 = gid >> 1;
+        ivec2 s2 = imageSize(dst2);
+        if (p2.x < s2.x && p2.y < s2.y) {
+            imageStore(dst2, p2, vec4(c2, 1.0));
+        }
+        sh[lid.y][lid.x] = c2;
+    }
+    if (pc.numMips <= 2) return;
+
+    barrier();
+    if ((lid.x & 3) == 0 && (lid.y & 3) == 0) {
+        vec3 c3 = 0.25 * (sh[lid.y][lid.x] + sh[lid.y][lid.x + 2]
+                        + sh[lid.y + 2][lid.x] + sh[lid.y + 2][lid.x + 2]);
+        ivec2 p3 = gid >> 2;
+        ivec2 s3 = imageSize(dst3);
+        if (p3.x < s3.x && p3.y < s3.y) {
+            imageStore(dst3, p3, vec4(c3, 1.0));
+        }
+        sh[lid.y][lid.x] = c3;
+    }
+    if (pc.numMips <= 3) return;
+
+    barrier();
+    if ((lid.x & 7) == 0 && (lid.y & 7) == 0) {
+        vec3 c4 = 0.25 * (sh[lid.y][lid.x] + sh[lid.y][lid.x + 4]
+                        + sh[lid.y + 4][lid.x] + sh[lid.y + 4][lid.x + 4]);
+        ivec2 p4 = gid >> 3;
+        ivec2 s4 = imageSize(dst4);
+        if (p4.x < s4.x && p4.y < s4.y) {
+            imageStore(dst4, p4, vec4(c4, 1.0));
+        }
+    }
+}

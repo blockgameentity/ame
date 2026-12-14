@@ -54,14 +54,12 @@ pub fn spawn() -> Levels {
                         let mut skip = vec![0u8; offset.saturating_sub(8)];
                         let _ = stdout.read_exact(&mut skip);
                     }
+                    let mut samples = [0.0f32; BLOCK];
                     while stdout.read_exact(&mut buf).is_ok() {
-                        let samples: Vec<f32> = buf
-                            .chunks_exact(4)
-                            .map(|b| {
-                                let b = [b[0], b[1], b[2], b[3]];
-                                if big { f32::from_be_bytes(b) } else { f32::from_le_bytes(b) }
-                            })
-                            .collect();
+                        for (dst, b) in samples.iter_mut().zip(buf.chunks_exact(4)) {
+                            let b = [b[0], b[1], b[2], b[3]];
+                            *dst = if big { f32::from_be_bytes(b) } else { f32::from_le_bytes(b) };
+                        }
                         let l = a.block(&samples);
                         if let Ok(mut o) = out.lock() {
                             *o = l;
@@ -85,11 +83,6 @@ pub fn spawn() -> Levels {
     levels
 }
 
-/// One-pole low-pass coefficient for a cutoff (Hz).
-fn pole(hz: f32) -> f32 {
-    1.0 - (-std::f32::consts::TAU * hz / RATE).exp()
-}
-
 #[derive(Default)]
 pub struct Analyser {
     lp_bass: f32,
@@ -103,7 +96,10 @@ pub struct Analyser {
 impl Analyser {
     /// One block of samples in, smoothed [bass, mids, highs, beat] out.
     pub fn block(&mut self, x: &[f32]) -> [f32; 4] {
-        let (kb, km) = (pole(150.0), pole(2000.0));
+        // Precomputed one-pole coefficients for 150 Hz and 2000 Hz at 16 kHz.
+        const KB: f32 = 0.05719843; // 1 - exp(-2*pi*150/16000)
+        const KM: f32 = 0.5440619;  // 1 - exp(-2*pi*2000/16000)
+        let (kb, km) = (KB, KM);
         let mut e = [0.0f32; 3];
         for &s in x {
             let s = if s.is_finite() { s.clamp(-4.0, 4.0) } else { 0.0 };

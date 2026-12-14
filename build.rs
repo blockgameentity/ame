@@ -31,9 +31,12 @@ fn main() {
         }
         let name = path.file_name().unwrap().to_str().unwrap().to_string();
         if name == "scene.frag" {
-            jobs.push((path.clone(), "scene_nort.frag".into(), vec!["-DNO_RT"]));
-            jobs.push((path.clone(), "roses.frag".into(), vec!["-DNO_RT", "-DROSE_PASS"]));
-            jobs.push((path.clone(), "fields.frag".into(), vec!["-DNO_RT", "-DFIELD_PASS"]));
+            jobs.push((path.clone(), "scene_sky.frag".into(), vec!["-DSKY_PASS"]));
+            jobs.push((path.clone(), "scene_sea.frag".into(), vec!["-DSEA_PASS"]));
+            jobs.push((path.clone(), "scene_sea_nort.frag".into(), vec!["-DSEA_PASS", "-DNO_RT"]));
+            jobs.push((path.clone(), "scene_roses.frag".into(), vec!["-DROSE_OVERLAY"]));
+            jobs.push((path.clone(), "fields.frag".into(), vec!["-DFIELD_PASS"]));
+            continue;
         }
         if name == "composite.frag" {
             jobs.push((path.clone(), "composite_mrt.frag".into(), vec!["-DTRAIL_MRT"]));

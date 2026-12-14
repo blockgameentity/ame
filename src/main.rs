@@ -11,7 +11,6 @@
 mod audio;
 mod config;
 mod gpu;
-mod rt;
 mod scene;
 mod schedule;
 mod sky;
@@ -51,14 +50,14 @@ pub struct FrameInput {
     pub ripples: [[f32; 4]; 4],
 }
 
-pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> FrameUniform {
+pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> (FrameUniform, Vec<[f32; 4]>) {
     let sched = schedule::intensity(f.t) as f32;
     let i = f.intensity.unwrap_or(sched * cfg.intensity) * (1.0 - f.calm * 0.85);
     let slow = schedule::slow(f.t);
     let (moon, moonx) = scene::moon(&f.pano, f.t, f.loc, cfg.moon);
     let (sun, sunx) = scene::sun(&f.pano, f.t, f.loc, cfg.sun);
     let still = 1.0 - f.calm;
-    FrameUniform {
+    let mut u = FrameUniform {
         res: [f.width as f32, f.height as f32, 1.0 / f.width as f32, 1.0 / f.height as f32],
         sres: {
             let (w, h) = (scaled(f.width, f.scale), scaled(f.height, f.scale));
@@ -86,7 +85,23 @@ pub fn frame_uniform(cfg: &Config, pal: &[[f32; 4]; 16], f: &FrameInput) -> Fram
         ripples: f.ripples,
         sun,
         sunx,
-    }
+        geow: [[0.0; 4]; 5],
+        rip_k: [[0.0; 4]; 14],
+        rip_a: [[0.0; 4]; 14],
+        sky_rot: [[0.0; 4]; 3],
+        moon_p: [0.0; 4],
+        sun_p: [0.0; 4],
+        shoot: [[0.0; 4]; 2],
+        misc: [0.0; 4],
+        hue_cs: [[0.0; 4]; 4],
+        rose_info: [0; 4],
+        rose_bbox: [[0.0; 4]; scene::MAX_ROSES],
+        rose_ring: [[0.0; 4]; scene::MAX_ROSES],
+        sea_grid0: [0.0; 4],
+        sea_grid1: [0.0; 4],
+    };
+    let roses = scene::finalize_frame(&mut u);
+    (u, roses)
 }
 
 /// Same rounding as gpu::Gpu::target.
@@ -223,12 +238,8 @@ fn render(mut cfg: Config, args: &[String]) -> Result<()> {
     };
     let pal = cfg.palette_linear()?;
     let mut gpu = gpu::Gpu::new(&cfg.gpu, &[], None, rt)?;
-    let sea = scene::Sea::build();
-    if rt {
-        gpu.upload_world(&sea)?;
-    }
     eprintln!("ame: {} {} {w}x{h}, {}", gpu.adapter, output.as_deref().unwrap_or("screen"),
-        if rt { format!("{} sea tiles in the BVH", sea.tiles.len()) } else { "no ray tracing".into() });
+        if rt { "ray-traced waves (heightfield)" } else { "no ray tracing" });
     let loc = cfg.location();
     {
         let m = sky::moon(t0, loc.0, loc.1);
@@ -252,7 +263,7 @@ fn render(mut cfg: Config, args: &[String]) -> Result<()> {
             last = now;
             let t = t0 - warm as f64 / fps + i as f64 / fps;
             let t = t.max(0.0);
-            (frame_uniform(&cfg, &pal, &FrameInput {
+            frame_uniform(&cfg, &pal, &FrameInput {
                 pano,
                 slice,
                 width: w,
@@ -268,7 +279,7 @@ fn render(mut cfg: Config, args: &[String]) -> Result<()> {
                 loc,
                 audio,
                 ripples: ripples.map(|r| if r[3] > 0.0 { [r[0], r[1], r[2] + (t - t0) as f32, r[3]] } else { r }),
-            }), sea.angles(t))
+            })
         },
         total,
         |i| i >= warm && (every || i + 1 == total),

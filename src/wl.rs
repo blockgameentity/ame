@@ -55,7 +55,7 @@ use wayland_protocols::wp::{
 
 use crate::config::Config;
 use crate::gpu::{Gpu, Target};
-use crate::scene::{Sea, OutputGeom, Pano, Slice};
+use crate::scene::{OutputGeom, Pano, Slice};
 use crate::{FrameInput, frame_uniform};
 
 struct Swap {
@@ -111,7 +111,6 @@ struct App {
     swapchain_fn: ash::khr::swapchain::Device,
     cfg: Config,
     pal: [[f32; 4]; 16],
-    sea: Sea,
     pano: Pano,
     views: Vec<View>,
     calm: f32,
@@ -163,7 +162,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let fractional = globals.bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ()).ok();
     let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, ()).ok();
 
-    let mut gpu = Gpu::new(
+    let gpu = Gpu::new(
         &cfg.gpu,
         &[ash::khr::surface::NAME, ash::khr::wayland_surface::NAME],
         None,
@@ -173,11 +172,6 @@ pub fn run(cfg: Config) -> Result<()> {
     let surface_fn = ash::khr::surface::Instance::load(&gpu.entry, &gpu.instance);
     let wl_surface_fn = ash::khr::wayland_surface::Instance::load(&gpu.entry, &gpu.instance);
     let swapchain_fn = ash::khr::swapchain::Device::load(&gpu.instance, &gpu.device);
-    let sea = Sea::build();
-    if gpu.rt {
-        gpu.upload_world(&sea)?;
-        eprintln!("ame: {} sea tiles in the BVH", sea.tiles.len());
-    }
     let loc = cfg.location();
     eprintln!("ame: the moon as seen from {:.1}, {:.1}", loc.0, loc.1);
     let audio = cfg.music.then(crate::audio::spawn);
@@ -201,7 +195,6 @@ pub fn run(cfg: Config) -> Result<()> {
         swapchain_fn,
         cfg,
         pal,
-        sea,
         pano: crate::scene::layout(&[]).0,
         views: Vec::new(),
         calm: 0.0,
@@ -588,17 +581,17 @@ impl App {
             ripples: [[0.0; 4]; 4],
         };
         let name = v.name.clone();
-        let (cfg, pal, sea) = (&self.cfg, &self.pal, &self.sea);
+        let (cfg, pal) = (&self.cfg, &self.pal);
         let mut rgba = Vec::new();
         self.gpu.render_headless(
             extent,
             1.0,
             |f| {
                 let t = input.t + f as f64 / 24.0;
-                (frame_uniform(cfg, pal, &FrameInput { frame: f, t, ..input }), sea.angles(t))
+                frame_uniform(cfg, pal, &FrameInput { frame: f, t, ..input })
             },
-            4,
-            |f| f == 3,
+            1,
+            |f| f == 0,
             |_, data| {
                 rgba = data.to_vec();
                 Ok(())
@@ -607,9 +600,9 @@ impl App {
         )?;
         // Dimmed so the lock indicator reads over it.
         for px in rgba.chunks_exact_mut(4) {
-            for c in &mut px[..3] {
-                *c = (*c as f32 * 0.6) as u8;
-            }
+            px[0] = ((px[0] as u16 * 154) >> 8) as u8;
+            px[1] = ((px[1] as u16 * 154) >> 8) as u8;
+            px[2] = ((px[2] as u16 * 154) >> 8) as u8;
         }
         let run = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         let dir = run.join("ame");
@@ -664,8 +657,7 @@ impl App {
             audio: self.audio(),
             ripples: self.ripples_at(t),
         };
-        let uniform = frame_uniform(&self.cfg, &self.pal, &input);
-        let angles = self.sea.angles(t);
+        let (uniform, roses) = frame_uniform(&self.cfg, &self.pal, &input);
         let (image, view, format, extent, done) = (
             swap.images[idx as usize],
             swap.views[idx as usize],
@@ -676,7 +668,7 @@ impl App {
         let surface = v.layer.wl_surface().clone();
         let chain = swap.chain;
         let mut target = self.views[i].target.take().unwrap();
-        let rec = self.gpu.record(&mut target, &uniform, &angles, self.views[i].visible.as_deref(), image, view, format, extent, vk::ImageLayout::PRESENT_SRC_KHR);
+        let rec = self.gpu.record(&mut target, &uniform, &roses, self.views[i].visible.as_deref(), image, view, format, extent, vk::ImageLayout::PRESENT_SRC_KHR);
         let sub = rec.and_then(|_| self.gpu.submit(&target, Some(sem), Some(done)));
         self.views[i].target = Some(target);
         sub?;

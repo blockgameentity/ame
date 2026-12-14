@@ -1,0 +1,85 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Computes the 2D polar geometric wave field once per frame into an RGBA16F
+// texture (~3 MB, fits in GPU L2 cache):
+//   r = height h
+//   g = dh/dx
+//   b = dh/dz
+//   a = bioluminescence patch bioPatch(xz)
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "common.glsl"
+
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D heightOut;
+
+float fastPow08(float u) {
+    float s = sqrt(u);
+    return mix(s * sqrt(s), u, 0.2);
+}
+
+vec3 seaHG(vec2 x, float d) {
+    if (d >= 665.0) return vec3(0.0);
+    float farFade = d <= 420.0 ? 1.0 : 1.0 - smoothstep(420.0, 665.0, d);
+    vec3 r = vec3(0.0);
+    {
+        vec4 w = F.geow[0];
+        float ph = dot(w.xy, x) + w.z;
+        float a = w.w * (d <= 276.0 ? 1.0 : 1.0 - smoothstep(276.0, 690.0, d)) * farFade;
+        float u = 0.5 + 0.5 * sin(ph);
+        float pu = fastPow08(u);
+        r.x += a * (2.0 * pu * u - 1.0);
+        r.yz += w.xy * (a * 1.8 * pu * cos(ph));
+    }
+    if (d < 420.0) {
+        vec4 w = F.geow[1];
+        float ph = dot(w.xy, x) + w.z;
+        float a = w.w * (d <= 168.0 ? 1.0 : 1.0 - smoothstep(168.0, 420.0, d)) * farFade;
+        float u = 0.5 + 0.5 * sin(ph);
+        float pu = fastPow08(u);
+        r.x += a * (2.0 * pu * u - 1.0);
+        r.yz += w.xy * (a * 1.8 * pu * cos(ph));
+    }
+    if (d < 270.0) {
+        vec4 w = F.geow[2];
+        float ph = dot(w.xy, x) + w.z;
+        float a = w.w * (d <= 108.0 ? 1.0 : 1.0 - smoothstep(108.0, 270.0, d)) * farFade;
+        float u = 0.5 + 0.5 * sin(ph);
+        float pu = fastPow08(u);
+        r.x += a * (2.0 * pu * u - 1.0);
+        r.yz += w.xy * (a * 1.8 * pu * cos(ph));
+    }
+    if (d < 165.0) {
+        vec4 w = F.geow[3];
+        float ph = dot(w.xy, x) + w.z;
+        float a = w.w * (d <= 66.0 ? 1.0 : 1.0 - smoothstep(66.0, 165.0, d)) * farFade;
+        float u = 0.5 + 0.5 * sin(ph);
+        float pu = fastPow08(u);
+        r.x += a * (2.0 * pu * u - 1.0);
+        r.yz += w.xy * (a * 1.8 * pu * cos(ph));
+    }
+    if (d < 102.0) {
+        vec4 w = F.geow[4];
+        float ph = dot(w.xy, x) + w.z;
+        float a = w.w * (d <= 40.8 ? 1.0 : 1.0 - smoothstep(40.8, 102.0, d)) * farFade;
+        float u = 0.5 + 0.5 * sin(ph);
+        float pu = fastPow08(u);
+        r.x += a * (2.0 * pu * u - 1.0);
+        r.yz += w.xy * (a * 1.8 * pu * cos(ph));
+    }
+    return r;
+}
+
+void main() {
+    ivec2 sz = imageSize(heightOut);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= sz.x || gid.y >= sz.y) return;
+
+    float u = (float(gid.x) + 0.5) / float(sz.x);
+    float v = (float(gid.y) + 0.5) / float(sz.y);
+    float yaw = F.sea_grid0.x + u / F.sea_grid0.y;
+    float r = exp(F.sea_grid0.z + v / F.sea_grid0.w);
+    vec2 xz = vec2(sin(yaw), cos(yaw)) * r;
+    vec3 hg = seaHG(xz, r);
+    float bio = smoothstep(0.2, 0.75, snoise(vec3(xz * 0.05, T() * 0.03 + 3.0)));
+    imageStore(heightOut, gid, vec4(hg, bio));
+}

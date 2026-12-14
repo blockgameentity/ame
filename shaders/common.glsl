@@ -23,14 +23,33 @@ layout(std140, set = 0, binding = 0) uniform FrameU {
     vec4 ripples[4]; // window ripples: desk x, y (mm), age (s), strength (0 = none)
     vec4 sun;       // night sun: direction, angular radius
     vec4 sunx;      // night sun: above the horizon (0..1), -, -, -
+    vec4 geow[5];   // (k*dir.x, k*dir.y, -waveOm(k)*T + phase, amp)
+    vec4 rip_k[14]; // (k*dir.x, k*dir.y, -waveOm(k)*T + fi*1.9, wl)
+    vec4 rip_a[14]; // (dir.x*steep, dir.y*steep, 0.5*steep^2, suffix_var)
+    vec4 sky_rot[3];// sky rotation matrix rows (xyz) + milkyNormal (w)
+    vec4 moon_p;    // moon desk.xy, pano.xy
+    vec4 sun_p;     // sun desk.xy, pano.xy
+    vec4 shoot[2];  // [head.xy, dir.xy], [len, fade, active, 0]
+    vec4 misc;      // cos(3*T*0.004), sin(3*T*0.004), moonLight, sunLight
+    vec4 hue_cs[4]; // (cos(h), sin(h)) for accent slots 0..7
+    uvec4 rose_info;// active rose count on this output
+    vec4 rose_bbox[12]; // active rose pano bboxes (min_x, min_y, max_x, max_y)
+    vec4 rose_ring[12]; // active rose sea ring centers (W.x, W.z, landed, slot_j)
+    vec4 sea_grid0;     // polar heightfield: (yawMin, invYawSpan, logRMin, invLogRSpan)
+    vec4 sea_grid1;     // sea vis sweep: (visYawMin, invVisYawSpan, visVTop, invVisVSpan)
 } F;
 
 layout(set = 0, binding = 3) uniform sampler2D sceneTex;
 layout(set = 0, binding = 4) uniform sampler2D trailPrev;
 layout(set = 0, binding = 5) uniform sampler2D trailTex;
-// The slow fields at 1/8 resolution (scene.frag FIELD_PASS): warp displacement
+// The slow fields at 1/16 resolution (scene.frag FIELD_PASS): warp displacement
 // (desk mm), hue-drift noise, snow-cluster noise.
 layout(set = 0, binding = 7) uniform sampler2D fieldTex;
+// Polar wave heightfield (sea_height.comp), column-swept (tWave, crestInk) (sea_sweep.comp),
+// and precomputed soft crest shadows (sea_shadow.comp).
+layout(set = 0, binding = 8) uniform sampler2D seaHeightTex;
+layout(set = 0, binding = 9) uniform sampler2D seaVisTex;
+layout(set = 0, binding = 10) uniform sampler2D seaShadowTex;
 
 // Palette slots.
 #define BG 0
@@ -108,11 +127,19 @@ float snoise(vec3 v) {
     return 105.0 * dot(m * m, vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
 }
 
+// Fast 2D hash for value noise (6 integer ops vs 21 for 3D pcg3d).
+float hash12_fast(vec2 p) {
+    uvec2 u = floatBitsToUint(p);
+    uint h = (u.x * 374761393u) ^ (u.y * 668265263u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return float(h ^ (h >> 16u)) * (1.0 / 4294967295.0);
+}
+
 float vnoise(vec2 p) {
     vec2 i = floor(p), f = fract(p);
     vec2 u = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash12(i), hash12(i + vec2(1, 0)), u.x),
-               mix(hash12(i + vec2(0, 1)), hash12(i + vec2(1, 1)), u.x), u.y);
+    return mix(mix(hash12_fast(i), hash12_fast(i + vec2(1.0, 0.0)), u.x),
+               mix(hash12_fast(i + vec2(0.0, 1.0)), hash12_fast(i + vec2(1.0, 1.0)), u.x), u.y);
 }
 
 float fbm2(vec2 p, int oct) {
@@ -129,12 +156,39 @@ vec2 curl2(vec2 p, float t) {
     return vec2(a - b, d - c) / (2.0 * e);
 }
 
+// Fast 1-step Newton-Raphson cube root (max rel err < 1.5e-4, 14 bits: exact for 8-bit sRGB).
+float fastCbrt(float x) {
+    if (x <= 0.0) return 0.0;
+    float y = uintBitsToFloat(floatBitsToUint(x) / 3u + 0x2a517d47u);
+    return (2.0 * y + x / (y * y)) * (1.0 / 3.0);
+}
+
+// Fast 3-output integer hash (10 ops vs 21 for pcg3d).
+vec3 hashu_fast(uvec3 p) {
+    uint h = (p.x * 374761393u) ^ (p.y * 668265263u) ^ (p.z * 2246822519u);
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= h >> 16u;
+    uint h2 = h * 1664525u + 1013904223u;
+    return vec3(
+        float(h & 0xFFFFu) * (1.0 / 65535.0),
+        float(h >> 16u) * (1.0 / 65535.0),
+        float(h2 >> 16u) * (1.0 / 65535.0)
+    );
+}
+
+// Fast pure-FMA cosine for ripples (max error < 0.001, zero SFU).
+float fastCos(float x) {
+    float v = abs(2.0 * fract(x * (1.0 / TAU)) - 1.0) - 0.5;
+    float v2 = v * v;
+    return v * (3.14159265 + v2 * (-5.1677128 + 2.4045 * v2));
+}
+
 // ---------------------------------------------------------------- colour
 vec3 toOklab(vec3 c) {
     float l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
     float m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
     float s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
-    l = pow(max(l, 0.0), 1.0 / 3.0); m = pow(max(m, 0.0), 1.0 / 3.0); s = pow(max(s, 0.0), 1.0 / 3.0);
+    l = fastCbrt(l); m = fastCbrt(m); s = fastCbrt(s);
     return vec3(0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
                 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
                 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s);
@@ -163,10 +217,10 @@ float panoPx() { return F.pano.x * F.view.w; }
 // The real moon: how far it is above the horizon (0..1), and how much light
 // it gives (a new moon or a set one gives almost none).
 float moonUp() { return F.moonx.z; }
-float moonLight() { return F.moonx.z * mix(0.06, 1.0, F.moonx.x); }
+float moonLight() { return F.misc.z; }
 
 // The night sun (config `sun`): above the horizon (0..1), which is also its
 // light. Blush (the palette's constant: Renai's soft companion to the red)
 // where the moon is the red accent.
-float sunLight() { return F.sunx.x; }
+float sunLight() { return F.misc.w; }
 vec3 sunCol() { return pal(BLUSH); }

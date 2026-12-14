@@ -1,0 +1,90 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Precomputes soft crest shadows on the polar wave grid (RG8: litMoon, litSun)
+// reading L2-cached seaHeightTex. Runs on ~393k texels instead of 2M+ pixels
+// (5x fewer shadow rays) and gives a true smooth penumbra across the light's disc.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+#include "common.glsl"
+
+layout(set = 0, binding = 1, rg8) writeonly uniform image2D shadowOut;
+
+const float WAVE_TOP = 0.686;
+const float SEA_R = 700.0;
+
+float lipM(float d) {
+    return d < 102.0 ? 0.48 : d < 165.0 ? 0.39 : d < 270.0 ? 0.30 : d < 420.0 ? 0.20 : 0.11;
+}
+float lipH(float d) {
+    return d < 102.0 ? 0.686 : d < 165.0 ? 0.646 : d < 270.0 ? 0.581 : d < 420.0 ? 0.471 : 0.301;
+}
+
+float sampleH(vec2 xz) {
+    float r2 = dot(xz, xz);
+    if (r2 >= 442225.0 || r2 < 1.0) return 0.0;
+    float r = sqrt(r2);
+    float yaw = atan(xz.x, xz.y);
+    float u = (yaw - F.sea_grid0.x) * F.sea_grid0.y;
+    if (u < 0.0 || u > 1.0) return -1.0; // outside FOV: unoccluded
+    float v = (log(r) - F.sea_grid0.z) * F.sea_grid0.w;
+    return textureLod(seaHeightTex, vec2(u, v), 0.0).r;
+}
+
+bool occluded(vec3 ro, vec3 rd) {
+    float rdxz = length(rd.xz);
+    if (rd.y >= 0.48 * rdxz) return false;
+    float t1 = rd.y > 1e-5 ? min(120.0, (WAVE_TOP - ro.y) / rd.y) : 120.0;
+    if (!(t1 > 0.04)) return false;
+    float t = 0.05;
+    for (int k = 0; k < 16; k++) {
+        vec3 q = ro + rd * t;
+        float d2 = dot(q.xz, q.xz);
+        if (d2 >= 442225.0) return false;
+        float d = sqrt(d2);
+        if (rd.y > 0.0 && q.y > lipH(d)) return false;
+        float h = sampleH(q.xz);
+        float diff = q.y - h;
+        if (diff <= 0.0) return true;
+        float denom = lipM(d) * rdxz - rd.y;
+        if (denom <= 1e-5) return false;
+        t += max(diff / denom, 0.025 * (1.0 + t * 0.04));
+        if (t > t1) return false;
+    }
+    return false;
+}
+
+float softLit(vec3 orig, vec4 K) {
+    vec3 L = K.xyz;
+    if (L.y >= 0.48) return 1.0;
+    vec3 mx = normalize(cross(vec3(0.0, 1.0, 0.0), L)), my = cross(L, mx);
+    vec2 o = 0.7 * K.w * vec2(0.6, 0.8);
+    float a = occluded(orig, normalize(L + mx * o.x + my * o.y)) ? 0.0 : 0.5;
+    float b = occluded(orig, normalize(L - mx * o.x - my * o.y)) ? 0.0 : 0.5;
+    return a + b;
+}
+
+void main() {
+    ivec2 sz = imageSize(shadowOut);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= sz.x || gid.y >= sz.y) return;
+
+    float ml = moonLight(), sl = sunLight();
+    if (F.info.x < 1u || (ml <= 0.0 && sl <= 0.0)) {
+        imageStore(shadowOut, gid, vec4(1.0, 1.0, 0.0, 0.0));
+        return;
+    }
+
+    float u = (float(gid.x) + 0.5) / float(sz.x);
+    float v = (float(gid.y) + 0.5) / float(sz.y);
+    vec3 hg = textureLod(seaHeightTex, vec2(u, v), 0.0).rgb;
+    float yaw = F.sea_grid0.x + u / F.sea_grid0.y;
+    float r = exp(F.sea_grid0.z + v / F.sea_grid0.w);
+    vec3 p = vec3(sin(yaw) * r, hg.x, cos(yaw) * r);
+    vec3 ng = normalize(vec3(-hg.y, 1.0, -hg.z));
+    vec3 orig = p + ng * 0.03;
+
+    float wS = smoothstep(0.35, 0.65, sl / max(sl + ml, 1e-4));
+    float litM = (ml > 0.0 && wS < 0.99) ? mix(softLit(orig, F.moon), 1.0, wS) : 1.0;
+    float litS = (sl > 0.0 && wS > 0.01) ? mix(1.0, softLit(orig, F.sun), wS) : 1.0;
+    imageStore(shadowOut, gid, vec4(litM, litS, 0.0, 0.0));
+}

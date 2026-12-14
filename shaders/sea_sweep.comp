@@ -1,0 +1,127 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// 1D front-to-back column horizon sweep: for every column x of the sea,
+// marches r from near to far reading L2-cached seaHeightTex, producing exact
+// primary ray distance (tWave) AND exact sub-pixel antialiased crest ink
+// (crestInk) in RG16F — eliminating primary ray marching AND all 6 overCrest
+// silhouette rays per pixel!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "common.glsl"
+
+layout(set = 0, binding = 1, rg16f) writeonly uniform image2D visOut;
+
+float crestInk(float d) { return smoothstep(0.0, 0.7, d) * (1.0 - smoothstep(1.3, 2.1, d)); }
+
+void main() {
+    ivec2 sz = imageSize(visOut);
+    int x = int(gl_GlobalInvocationID.x);
+    if (x >= sz.x) return;
+
+    float ux = (float(x) + 0.5) / float(sz.x);
+    float yaw = F.sea_grid1.x + ux / F.sea_grid1.y;
+    float uHeightX = (yaw - F.sea_grid0.x) * F.sea_grid0.y;
+    float roY = F.pano.w;
+    float visVTop = F.sea_grid1.z;
+    float invVisVSpan = F.sea_grid1.w;
+    float dvPerPx = 1.0 / (invVisVSpan * float(sz.y));
+    float visVBot = visVTop - 1.0 / invVisVSpan;
+    float opx = panoPx();
+    float pxRatio = dvPerPx / max(opx, 1e-7); // output pixels per vis row
+
+    // Start just in front of the nearest visible water at the bottom of the screen.
+    float rStart = max(1.0, (roY - 0.7) / max(-visVBot, 0.02) * 0.85);
+    float uStart = clamp((log(rStart) - F.sea_grid0.z) * F.sea_grid0.w, 0.0, 1.0);
+    float invLogRSpan = 1.0 / F.sea_grid0.w;
+
+    // 3-deep register buffer of most recently written rows so we can stamp
+    // antialiased crest ink into the 3 pixels below a silhouette with ZERO imageLoad.
+    vec2 hist[3] = vec2[](vec2(0.0), vec2(0.0), vec2(0.0));
+    int histY[3] = int[](-1, -1, -1);
+
+    int curY = sz.y - 1;
+    float vMax = -1e9;
+    float rAtVMax = rStart;
+    float prevV = -1e9;
+    float prevR = rStart;
+
+    const int STEPS = 256;
+    float du = (1.0 - uStart) / float(STEPS);
+    float rMul = exp(du * invLogRSpan);
+    float r = exp(F.sea_grid0.z + uStart * invLogRSpan);
+    float uR = uStart;
+
+    for (int k = 0; k <= STEPS; k++) {
+        float h = textureLod(seaHeightTex, vec2(uHeightX, uR), 0.0).r;
+        float v = (h - roY) / r;
+        if (k == 0) {
+            prevV = v;
+            prevR = r;
+            vMax = v;
+            rAtVMax = r;
+            uR += du;
+            r *= rMul;
+            continue;
+        }
+        if (v > vMax) {
+            // Did the ray just above vMax jump over a crest silhouette?
+            if (r > rAtVMax * 1.12 + 0.15 && rAtVMax < 270.0) {
+                float nearFade = (1.0 - smoothstep(120.0, 260.0, rAtVMax)) * 0.85;
+                for (int m = 0; m < 3; m++) {
+                    if (histY[m] >= 0) {
+                        float vy = visVTop - (float(histY[m]) + 0.5) * dvPerPx;
+                        float dPx = (vMax - vy) / dvPerPx * pxRatio;
+                        hist[m].g = max(hist[m].g, crestInk(dPx) * nearFade);
+                    }
+                }
+            }
+            // Fill every row curY whose elevation lies in [vMax, v].
+            float invDV = 1.0 / max(v - prevV, 1e-7);
+            while (curY >= 0) {
+                float vy = visVTop - (float(curY) + 0.5) * dvPerPx;
+                if (vy > v) break;
+                float frac = clamp((vy - prevV) * invDV, 0.0, 1.0);
+                float rHit = mix(prevR, r, frac);
+                float tHit = rHit * sqrt(1.0 + vy * vy);
+                // Flush oldest buffered pixel.
+                if (histY[2] >= 0) {
+                    imageStore(visOut, ivec2(x, histY[2]), vec4(hist[2], 0.0, 0.0));
+                }
+                hist[2] = hist[1]; histY[2] = histY[1];
+                hist[1] = hist[0]; histY[1] = histY[0];
+                hist[0] = vec2(tHit, 0.0); histY[0] = curY;
+                curY--;
+            }
+            vMax = v;
+            rAtVMax = r;
+        }
+        prevV = v;
+        prevR = r;
+        uR += du;
+        r *= rMul;
+        if (curY < 0) break;
+    }
+
+    // Last crest before the far sea plane.
+    if (rAtVMax < 270.0) {
+        float nearFade = (1.0 - smoothstep(120.0, 260.0, rAtVMax)) * 0.85;
+        for (int m = 0; m < 3; m++) {
+            if (histY[m] >= 0) {
+                float vy = visVTop - (float(histY[m]) + 0.5) * dvPerPx;
+                float dPx = (vMax - vy) / dvPerPx * pxRatio;
+                hist[m].g = max(hist[m].g, crestInk(dPx) * nearFade);
+            }
+        }
+    }
+    // Flush register buffer.
+    for (int m = 0; m < 3; m++) {
+        if (histY[m] >= 0) {
+            imageStore(visOut, ivec2(x, histY[m]), vec4(hist[m], 0.0, 0.0));
+        }
+    }
+    // Clear remaining rows above the geometric waves (farSea / sky).
+    while (curY >= 0) {
+        imageStore(visOut, ivec2(x, curY), vec4(0.0));
+        curY--;
+    }
+}
